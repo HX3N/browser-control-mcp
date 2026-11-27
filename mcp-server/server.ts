@@ -46,7 +46,7 @@ function dedent(text: string): string {
 const mcpServer = new McpServer(
   {
     name: "BrowserControl",
-    version: "1.5.1",
+    version: "1.5.2",
   },
   {
     instructions: dedent(`

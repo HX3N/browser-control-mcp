@@ -3,7 +3,7 @@
   "version": "1.5.0",
   "main": "dist/background.js",
   "scripts": {
-    "build": "esbuild background.ts --bundle --loader:.svg=text --outfile=dist/background.js && esbuild options.ts --bundle --loader:.svg=text --outfile=dist/options.js && esbuild popup.ts --bundle --loader:.svg=text --outfile=dist/popup.js && esbuild overlay-test.ts --bundle --loader:.svg=text --outfile=dist/overlay-test.js",
+    "build": "esbuild background.ts options.ts popup.ts overlay-test.ts --bundle --loader:.svg=text --outdir=dist",
     "test": "jest",
     "package": "npm run build && web-ext build"
   },
@@ -16,10 +16,8 @@
     "esbuild": "0.25.1",
     "jest": "^30.0.4",
     "jest-environment-jsdom": "^30.0.4",
-    "nx": "20.6.0",
     "ts-jest": "^29.4.0",
     "typescript": "^5.8.2",
     "web-ext": "^10.6.0"
-  },
-  "nx": {}
+  }
 }
