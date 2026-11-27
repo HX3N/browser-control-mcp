@@ -306,3 +306,15 @@ export interface ExtensionError {
   dialogs?: string[];
   consoleMessages?: string[];
 }
+
+export interface ConnectionHello {
+  control: "hello";
+  nonce: string;
+  signature: string;
+}
+
+export interface ConnectionPing {
+  control: "ping";
+}
+
+export type ExtensionControlFrame = ConnectionHello | ConnectionPing;

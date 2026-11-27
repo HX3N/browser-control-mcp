@@ -26,9 +26,11 @@ import type {
   ScreenshotExtensionMessage,
   TabNavigatedExtensionMessage,
   OpenedTabIdExtensionMessage,
+  ConnectionHello,
+  ServerControlFrame,
 } from "@browser-control-mcp/common";
 import { isPortInUse, withPageEvents } from "./util";
-import { IMAGE_LIMIT_MB_RANGE } from "./limits";
+import { IMAGE_LIMIT_MB_RANGE, PORT_SCAN_RANGE } from "./limits";
 import * as crypto from "crypto";
 
 const WS_DEFAULT_PORT = 8089;
@@ -48,9 +50,7 @@ const INTERACTION_RESPONSE_TIMEOUT_MS = 15000;
 // to sit above the extension's own settle timeout.
 const NAVIGATION_RESPONSE_TIMEOUT_MS = 20000;
 const WAIT_RESPONSE_GRACE_MS = 5000;
-// The extension grows its probe range on the same base port, so both sides converge without
-// any discovery protocol.
-const PORT_SCAN_RANGE = 16;
+const CONNECTION_WAIT_MS = 10000;
 // The largest file the popup lets an image read carry, as base64, plus room for the frame
 // around it. ws would otherwise cut the socket at its own 100MiB default.
 const MAX_FRAME_BYTES = Math.ceil((IMAGE_LIMIT_MB_RANGE.max * 1024 * 1024 * 4) / 3) + 1024 * 1024;
@@ -75,6 +75,7 @@ interface ExtensionRequestResolver<T extends ExtensionMessage["resource"]> {
   resource: T;
   resolve: (value: Extract<ExtensionMessage, { resource: T }>) => void;
   reject: (reason?: string) => void;
+  connection: WebSocket;
 }
 
 export class BrowserAPI {
@@ -89,6 +90,8 @@ export class BrowserAPI {
     string,
     ExtensionRequestResolver<ExtensionMessage["resource"]>
   > = new Map();
+  private sentOn: Map<string, WebSocket> = new Map();
+  private connectionWaiters: Set<() => void> = new Set();
 
   async init() {
     const { secret, port } = readConfig();
@@ -124,15 +127,26 @@ export class BrowserAPI {
     for (const wsServer of servers) {
       console.error(`WebSocket server listening on port ${boundPort}`);
       wsServer.on("connection", async (connection) => {
-        this.ws = connection;
+        console.error("WebSocket connection opened on port", boundPort);
 
-        console.error("WebSocket connection established on port", boundPort);
-
-        this.ws.on("message", (message) => {
+        let greeted = false;
+        connection.on("close", () => this.dropConnection(connection));
+        connection.on("message", (message) => {
           // Anything thrown here escapes into the socket's own data handler and takes the
           // connection down, which surfaces on the next command as a dropped extension.
           try {
             const decoded = JSON.parse(message.toString());
+            if (decoded.control === "hello") {
+              greeted = this.answerHello(connection, decoded);
+              return;
+            }
+            if (!greeted) {
+              return;
+            }
+            if (decoded.control === "ping") {
+              this.sendControl(connection, { control: "pong" });
+              return;
+            }
             if (isErrorMessage(decoded)) {
               this.handleExtensionError(decoded);
               return;
@@ -164,7 +178,7 @@ export class BrowserAPI {
     uploadId: string,
     base64: string
   ): Promise<UploadChunkAckExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "upload-chunk",
       tabId,
       ...target,
@@ -229,7 +243,7 @@ export class BrowserAPI {
     cookieStoreId?: string,
     newWindow?: boolean
   ): Promise<OpenedTabIdExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "open-tab",
       url,
       ...(cookieStoreId ? { cookieStoreId } : {}),
@@ -246,7 +260,7 @@ export class BrowserAPI {
     tabId: number,
     url: string
   ): Promise<TabNavigatedExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "navigate-tab",
       tabId,
       url,
@@ -259,7 +273,7 @@ export class BrowserAPI {
   }
 
   async closeTabs(tabIds: number[]) {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "close-tabs",
       tabIds,
     });
@@ -271,7 +285,7 @@ export class BrowserAPI {
   }
 
   async getTabList(): Promise<BrowserTab[]> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "get-tab-list",
     });
     const message = await this.waitForResponse(correlationId, "tabs");
@@ -281,7 +295,7 @@ export class BrowserAPI {
   async getBrowserRecentHistory(
     searchQuery?: string
   ): Promise<BrowserHistoryItem[]> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "get-browser-recent-history",
       searchQuery,
     });
@@ -301,7 +315,7 @@ export class BrowserAPI {
     },
     target?: ElementTarget
   ): Promise<PageExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "read-page",
       tabId,
       ...options,
@@ -320,7 +334,7 @@ export class BrowserAPI {
     maxMatches: number,
     caseSensitive: boolean
   ): Promise<FindHighlightExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "find-highlight",
       tabId,
       queryPhrase,
@@ -343,7 +357,7 @@ export class BrowserAPI {
     target?: ElementTarget,
     region?: ViewportRegion
   ): Promise<ScreenshotExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "capture-screenshot",
       tabId,
       format,
@@ -364,7 +378,7 @@ export class BrowserAPI {
     tabId: number,
     target?: ElementTarget
   ): Promise<PageMediaExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "get-media",
       tabId,
       ...target,
@@ -380,7 +394,7 @@ export class BrowserAPI {
     tabId: number,
     url: string
   ): Promise<MediaContentExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "fetch-media",
       tabId,
       url,
@@ -399,7 +413,7 @@ export class BrowserAPI {
     clickCount: number,
     modifiers: KeyModifier[]
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "click-element",
       tabId,
       button,
@@ -418,7 +432,7 @@ export class BrowserAPI {
     tabId: number,
     target: ElementTarget
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "hover-element",
       tabId,
       ...target,
@@ -435,7 +449,7 @@ export class BrowserAPI {
     target: ElementTarget & OriginGuarded,
     to: ElementTarget
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "drag-element",
       tabId,
       ...target,
@@ -453,7 +467,7 @@ export class BrowserAPI {
     target: ElementTarget & OriginGuarded,
     files: UploadFile[]
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "upload-files",
       tabId,
       files,
@@ -472,7 +486,7 @@ export class BrowserAPI {
     url: string | undefined,
     filename: string | undefined
   ): Promise<DownloadResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "download-file",
       tabId,
       ...target,
@@ -490,7 +504,7 @@ export class BrowserAPI {
     tabId: number,
     bounds: { width?: number; height?: number; left?: number; top?: number }
   ): Promise<WindowResizedExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "resize-window",
       tabId,
       ...bounds,
@@ -504,7 +518,7 @@ export class BrowserAPI {
     clear: boolean,
     limit: number
   ): Promise<NetworkRequestsExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "get-network-requests",
       tabId,
       urlPattern,
@@ -526,7 +540,7 @@ export class BrowserAPI {
     submit: boolean,
     clickAfter?: ElementTarget
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "type-text",
       tabId,
       text,
@@ -549,7 +563,7 @@ export class BrowserAPI {
     repeat: number,
     target: ElementTarget & OriginGuarded
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "press-key",
       tabId,
       key,
@@ -570,7 +584,7 @@ export class BrowserAPI {
     amount: number | undefined,
     target: ElementTarget
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "scroll-page",
       tabId,
       direction,
@@ -589,7 +603,7 @@ export class BrowserAPI {
     target: ElementTarget & OriginGuarded,
     values: string[]
   ): Promise<InteractionResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "select-option",
       tabId,
       values,
@@ -608,7 +622,7 @@ export class BrowserAPI {
     expectedOrigin?: string,
     frameRef?: string
   ): Promise<ScriptResultExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "execute-js",
       tabId,
       code,
@@ -632,7 +646,7 @@ export class BrowserAPI {
       within?: ElementTarget;
     }
   ): Promise<PageWaitExtensionMessage> {
-    const correlationId = this.sendMessageToExtension({
+    const correlationId = await this.sendMessageToExtension({
       cmd: "wait-for-page",
       tabId,
       ...options,
@@ -653,10 +667,87 @@ export class BrowserAPI {
     return hmac.digest("hex");
   }
 
-  private sendMessageToExtension(message: ServerMessage): string {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error("WebSocket is not open");
+  private answerHello(connection: WebSocket, hello: ConnectionHello): boolean {
+    if (
+      typeof hello.nonce !== "string" ||
+      hello.signature !== this.createSignature(`hello:${hello.nonce}`)
+    ) {
+      console.error("Rejected an extension connection signed with another secret key");
+      connection.close();
+      return false;
     }
+    this.sendControl(connection, {
+      control: "welcome",
+      nonce: hello.nonce,
+      signature: this.createSignature(`welcome:${hello.nonce}`),
+    });
+    this.adoptConnection(connection);
+    console.error("Extension connected on port", this.boundPort);
+    return true;
+  }
+
+  private sendControl(connection: WebSocket, frame: ServerControlFrame) {
+    if (connection.readyState === WebSocket.OPEN) {
+      connection.send(JSON.stringify(frame));
+    }
+  }
+
+  private adoptConnection(connection: WebSocket) {
+    this.ws = connection;
+    for (const wake of this.connectionWaiters) {
+      wake();
+    }
+  }
+
+  private dropConnection(connection: WebSocket) {
+    if (this.ws === connection) {
+      this.ws = null;
+    }
+    for (const [correlationId, request] of [...this.extensionRequestMap]) {
+      if (request.connection !== connection) {
+        continue;
+      }
+      this.extensionRequestMap.delete(correlationId);
+      request.reject(
+        "The connection to the Firefox extension dropped before it answered. The command " +
+          "may already have run: read the page before repeating anything that changes it. " +
+          "The extension reconnects on its own within a few seconds; call the tool again."
+      );
+    }
+  }
+
+  private isOpen(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  private async openConnection(): Promise<WebSocket> {
+    if (!this.isOpen()) {
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.connectionWaiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, CONNECTION_WAIT_MS);
+        this.connectionWaiters.add(wake);
+      });
+    }
+    if (!this.ws || !this.isOpen()) {
+      throw new Error(
+        `The Firefox extension is not connected to this MCP server (port ${
+          this.boundPort ?? "not bound yet"
+        }); waited ${CONNECTION_WAIT_MS / 1000} s. The extension reconnects on its own ` +
+          "every few seconds, so call the tool again shortly. If this keeps failing, check " +
+          "that the extension is installed and enabled, that it and this server come from " +
+          "the same version, and that its secret key matches the one this server was " +
+          "registered with."
+      );
+    }
+    return this.ws;
+  }
+
+  private async sendMessageToExtension(message: ServerMessage): Promise<string> {
+    const ws = await this.openConnection();
 
     const correlationId = Math.random().toString(36).substring(2);
     const req: ServerMessageRequest = { ...message, correlationId };
@@ -668,7 +759,8 @@ export class BrowserAPI {
     };
 
     // Send the signed message to the extension
-    this.ws.send(JSON.stringify(signedMessage));
+    ws.send(JSON.stringify(signedMessage));
+    this.sentOn.set(correlationId, ws);
 
     return correlationId;
   }
@@ -706,10 +798,13 @@ export class BrowserAPI {
   ): Promise<Extract<ExtensionMessage, { resource: T }>> {
     return new Promise<Extract<ExtensionMessage, { resource: T }>>(
       (resolve, reject) => {
+        const connection = this.sentOn.get(correlationId)!;
+        this.sentOn.delete(correlationId);
         this.extensionRequestMap.set(correlationId, {
           resolve: resolve as (value: ExtensionMessage) => void,
           resource,
           reject,
+          connection,
         });
         setTimeout(() => {
           this.extensionRequestMap.delete(correlationId);

@@ -55,6 +55,7 @@ import {
   getOverlayTimings,
   setOverlayTimings,
   OVERLAY_TIMING_LIMITS,
+  probedPorts,
 } from "./extension-config";
 import {
   grantTabAuthorization,
@@ -73,9 +74,6 @@ import type {
 } from "./popup-messages";
 
 const UNSCRIPTABLE_SCHEME = /^(about|moz-extension|chrome|resource|view-source|data|file):/i;
-
-const SLOT_SYNC_INTERVAL_MS = 2000;
-const MAX_SPARE_SLOTS = 15;
 
 startNetworkLog();
 
@@ -149,6 +147,7 @@ function openSlot(port: number, role: ConnectionSlot["role"], secret: string) {
     messageHandler.releaseAllTabs().catch((error) => {
       console.error("Failed to release tabs after the session ended:", error);
     });
+    void syncSlotsFromConfig(secret);
   });
 
   wsClient.addMessageListener(async (message) => {
@@ -169,55 +168,25 @@ function openSlot(port: number, role: ConnectionSlot["role"], secret: string) {
   });
 }
 
-// Nothing tells the extension how many sessions exist, so keeping exactly one idle slot above
-// the highest taken port is what makes the range grow and shrink with them.
 function syncSlots(
   fixedPorts: number[],
   disabledPorts: number[],
   secret: string
 ) {
   const isDisabled = (port: number) => disabledPorts.includes(port);
+  const wanted = probedPorts(fixedPorts, disabledPorts);
 
-  for (const port of fixedPorts) {
-    if (!isDisabled(port) && !slots.some((slot) => slot.port === port)) {
-      openSlot(port, "fixed", secret);
-    }
-  }
-
-  const spareBase = Math.max(...fixedPorts) + 1;
-  const cap = spareBase + MAX_SPARE_SLOTS - 1;
-  const connectedPorts = slots
-    .filter((slot) => slot.client.isConnected())
-    .map((slot) => slot.port);
-  const highestConnected = connectedPorts.length
-    ? Math.max(...connectedPorts)
-    : spareBase - 1;
-  const highestWanted = Math.min(
-    cap,
-    Math.max(spareBase, highestConnected + 1)
-  );
-  // Only sessions grow the range, but a port the user switched off still holds its place in it:
-  // counting it only here keeps switching one off from retiring the idle slot above it, without
-  // opening a new probe above a port the user just switched off.
-  const highestKept = Math.min(
-    cap,
-    Math.max(highestWanted, ...disabledPorts.map((port) => port + 1))
-  );
-
-  for (let port = spareBase; port <= highestWanted; port++) {
-    if (!isDisabled(port) && !slots.some((slot) => slot.port === port)) {
-      openSlot(port, "spare", secret);
+  for (const port of wanted) {
+    if (!slots.some((slot) => slot.port === port)) {
+      openSlot(port, fixedPorts.includes(port) ? "fixed" : "spare", secret);
     }
   }
 
   for (const slot of [...slots]) {
-    // A socket mid-handshake is not a failure: a slot the user just reopened sits outside
-    // the window until it connects, and retiring it here would close it before it can.
     const isRetired =
       slot.role === "spare" &&
-      slot.port > highestKept &&
-      !slot.client.isConnected() &&
-      !slot.client.isConnecting();
+      !wanted.includes(slot.port) &&
+      !slot.client.isConnected();
     // A port switched off in the popup is dropped even while a session holds it: that is the
     // point of the button.
     if (isRetired || isDisabled(slot.port)) {
@@ -232,17 +201,9 @@ async function syncSlotsFromConfig(secret: string) {
   syncSlots(await getPorts(), await getDisabledPorts(), secret);
 }
 
-// syncSlots grows the spare window off already-connected slots, so a port not yet finished
-// handshaking can make later ports miss that window; a port the user just turned on is opened directly instead.
-async function enablePorts(ports: number[], secret: string) {
-  const fixedPorts = await getPorts();
+async function enablePorts(ports: number[]) {
   for (const port of ports) {
     await setPortEnabled(port, true);
-  }
-  for (const port of ports) {
-    if (!slots.some((slot) => slot.port === port)) {
-      openSlot(port, fixedPorts.includes(port) ? "fixed" : "spare", secret);
-    }
   }
 }
 
@@ -325,7 +286,17 @@ async function buildStatus(): Promise<PopupStatus> {
   const container = await getContainerChoice();
   const disabledPorts = await getDisabledPorts();
   const ports = await getPorts();
-  const live = [...slots].map((slot) => ({
+  const highestConnected = Math.max(
+    ...ports,
+    ...slots.filter((slot) => slot.client.isConnected()).map((slot) => slot.port)
+  );
+  const shown = slots.filter(
+    (slot) =>
+      slot.role === "fixed" ||
+      slot.client.isConnected() ||
+      slot.port === highestConnected + 1
+  );
+  const live = shown.map((slot) => ({
     port: slot.port,
     role: slot.role,
     connected: slot.client.isConnected(),
@@ -402,7 +373,7 @@ async function handlePopupRequest(request: PopupRequest): Promise<PopupStatus> {
       break;
     case "set-port-enabled":
       if (request.enabled) {
-        await enablePorts([request.port], activeSecret);
+        await enablePorts([request.port]);
       } else {
         await setPortEnabled(request.port, false);
       }
@@ -410,7 +381,7 @@ async function handlePopupRequest(request: PopupRequest): Promise<PopupStatus> {
       break;
     case "set-all-ports-enabled":
       if (request.enabled) {
-        await enablePorts(await getDisabledPorts(), activeSecret);
+        await enablePorts(await getDisabledPorts());
       } else {
         const ports = new Set([
           ...(await getPorts()),
@@ -540,9 +511,6 @@ initExtension()
     }
     activeSecret = secret;
     void syncSlotsFromConfig(secret);
-    setInterval(() => {
-      void syncSlotsFromConfig(secret);
-    }, SLOT_SYNC_INTERVAL_MS);
 
     initTabAuthorizationTracking();
     initPopupChannel();

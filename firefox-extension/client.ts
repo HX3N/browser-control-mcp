@@ -1,11 +1,20 @@
 import type {
   ExtensionMessage,
   ExtensionError,
+  ExtensionControlFrame,
   ServerMessageRequest,
 } from "@browser-control-mcp/common";
 import { getMessageSignature } from "./auth";
 
 const RECONNECT_INTERVAL = 2000; // 2 seconds
+const PONG_TIMEOUT_MS = 10000;
+const PROBE_TIMEOUT_MS = 1500;
+
+function randomNonce(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
 
 export class WebsocketClient {
   private socket: WebSocket | null = null;
@@ -16,6 +25,12 @@ export class WebsocketClient {
   private messageCallback: ((data: ServerMessageRequest) => void) | null = null;
   private closeCallback: (() => void) | null = null;
   private lastConnectedAt: number | null = null;
+  private nonce: string | null = null;
+  private established = false;
+  private pendingWelcome: Promise<void> | null = null;
+  private lastPongAt = 0;
+  private probing = false;
+  private stopped = false;
 
   constructor(port: number, secret: string) {
     this.port = port;
@@ -27,12 +42,20 @@ export class WebsocketClient {
   }
 
   public isConnected(): boolean {
-    return this.socket !== null && this.socket.readyState === WebSocket.OPEN;
+    return (
+      this.established &&
+      this.socket !== null &&
+      this.socket.readyState === WebSocket.OPEN
+    );
   }
 
   public isConnecting(): boolean {
+    if (this.socket === null) {
+      return false;
+    }
     return (
-      this.socket !== null && this.socket.readyState === WebSocket.CONNECTING
+      this.socket.readyState === WebSocket.CONNECTING ||
+      (this.socket.readyState === WebSocket.OPEN && !this.established)
     );
   }
 
@@ -42,57 +65,168 @@ export class WebsocketClient {
 
   public connect(): void {
     console.log("Connecting to WebSocket server at port", this.port);
+    this.stopped = false;
 
-    this.socket = new WebSocket(`ws://localhost:${this.port}`);
-
-    this.socket.addEventListener("open", () => {
-      console.log("Connected to WebSocket server at port", this.port);
-      this.connectionAttempts = 0;
-      this.lastConnectedAt = Date.now();
-    });
-
-    this.socket.addEventListener("close", () => {
-      console.log("WebSocket connection closed event at port", this.port);
-      this.connectionAttempts = 0;
-      const hadSession = this.lastConnectedAt !== null;
-      this.lastConnectedAt = null;
-      if (hadSession && this.closeCallback) {
-        this.closeCallback();
-      }
-    });
-
-    this.socket.addEventListener("error", (event) => {
-      console.error("WebSocket error:", event);
-    });
-
-    this.socket.addEventListener("message", async (event) => {
-      if (this.messageCallback === null) {
-        return;
-      }
-      try {
-        const signedMessage = JSON.parse(event.data);
-        const messageSig = await getMessageSignature(
-          JSON.stringify(signedMessage.payload),
-          this.secret
-        );
-        if (messageSig.length === 0 || messageSig !== signedMessage.signature) {
-          console.error("Invalid message signature");
-          await this.sendErrorToServer(
-            signedMessage.payload.correlationId,
-            "Invalid message signature - extension and server not in sync"
-          );
-          return;
-        }
-        this.messageCallback(signedMessage.payload);
-      } catch (error) {
-        console.error("Failed to parse message:", error);
-      }
-    });
+    if (!this.probing) {
+      this.probing = true;
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(
+        () => controller.abort(),
+        PROBE_TIMEOUT_MS
+      );
+      // Firefox delays every WebSocket to a host:port that refused one, up to 60 s, and dials one
+      // localhost socket at a time; a plain request is not delayed, so only a live port gets a socket.
+      fetch(`http://localhost:${this.port}/`, { signal: controller.signal })
+        .then(
+          () => {
+            if (
+              !this.stopped &&
+              (this.socket === null ||
+                this.socket.readyState === WebSocket.CLOSED)
+            ) {
+              this.openSocket();
+            }
+          },
+          () => {}
+        )
+        .finally(() => {
+          window.clearTimeout(abortTimer);
+          this.probing = false;
+        });
+    }
 
     // Start reconnection timer if not already running
     if (this.reconnectTimer === null) {
       this.startReconnectTimer();
     }
+  }
+
+  private openSocket(): void {
+    const socket = new WebSocket(`ws://localhost:${this.port}`);
+    this.socket = socket;
+    this.established = false;
+    this.pendingWelcome = null;
+    this.nonce = null;
+
+    socket.addEventListener("open", async () => {
+      if (this.socket !== socket) {
+        return;
+      }
+      console.log("Connected to WebSocket server at port", this.port);
+      const nonce = randomNonce();
+      this.nonce = nonce;
+      this.sendControl({
+        control: "hello",
+        nonce,
+        signature: await getMessageSignature(`hello:${nonce}`, this.secret),
+      });
+    });
+
+    socket.addEventListener("close", () => {
+      if (this.socket !== socket) {
+        return;
+      }
+      console.log("WebSocket connection closed event at port", this.port);
+      this.endSession();
+    });
+
+    socket.addEventListener("error", (event) => {
+      console.error("WebSocket error:", event);
+    });
+
+    socket.addEventListener("message", async (event) => {
+      if (this.socket !== socket) {
+        return;
+      }
+      try {
+        const frame = JSON.parse(event.data);
+        if (frame.control === "welcome") {
+          this.pendingWelcome = this.acceptWelcome(
+            socket,
+            frame.nonce,
+            frame.signature
+          );
+          await this.pendingWelcome;
+          return;
+        }
+        if (frame.control === "pong") {
+          this.lastPongAt = Date.now();
+          return;
+        }
+        if (this.pendingWelcome !== null) {
+          await this.pendingWelcome;
+          if (this.socket !== socket) {
+            return;
+          }
+        }
+        if (!this.established || this.messageCallback === null) {
+          return;
+        }
+        const messageSig = await getMessageSignature(
+          JSON.stringify(frame.payload),
+          this.secret
+        );
+        if (messageSig.length === 0 || messageSig !== frame.signature) {
+          console.error("Invalid message signature");
+          await this.sendErrorToServer(
+            frame.payload.correlationId,
+            "Invalid message signature - extension and server not in sync"
+          );
+          return;
+        }
+        this.messageCallback(frame.payload);
+      } catch (error) {
+        console.error("Failed to parse message:", error);
+      }
+    });
+  }
+
+  private async acceptWelcome(
+    socket: WebSocket,
+    nonce: unknown,
+    signature: unknown
+  ): Promise<void> {
+    const expected =
+      this.nonce === null
+        ? ""
+        : await getMessageSignature(`welcome:${this.nonce}`, this.secret);
+    if (this.socket !== socket) {
+      return;
+    }
+    if (nonce !== this.nonce || expected.length === 0 || signature !== expected) {
+      console.error("Server at port", this.port, "does not share this secret key");
+      this.abandonSocket();
+      return;
+    }
+    this.established = true;
+    this.connectionAttempts = 0;
+    this.lastConnectedAt = Date.now();
+    this.lastPongAt = Date.now();
+  }
+
+  private sendControl(frame: ExtensionControlFrame): void {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(frame));
+    }
+  }
+
+  private endSession(): void {
+    this.connectionAttempts = 0;
+    this.established = false;
+    this.pendingWelcome = null;
+    this.nonce = null;
+    const hadSession = this.lastConnectedAt !== null;
+    this.lastConnectedAt = null;
+    if (hadSession && this.closeCallback) {
+      this.closeCallback();
+    }
+  }
+
+  private abandonSocket(): void {
+    const socket = this.socket;
+    this.socket = null;
+    this.endSession();
+    socket?.close();
   }
 
   public addMessageListener(
@@ -107,12 +241,19 @@ export class WebsocketClient {
 
   private startReconnectTimer(): void {
     this.reconnectTimer = window.setInterval(() => {
-      if (this.socket && this.socket.readyState === WebSocket.CONNECTING) {
+      if (this.isConnecting()) {
         this.connectionAttempts++;
 
         if (this.connectionAttempts > 2) {
           // Avoid long retry backoff periods by resetting the connection
-          this.socket.close();
+          this.abandonSocket();
+        }
+      } else if (this.isConnected()) {
+        if (Date.now() - this.lastPongAt > PONG_TIMEOUT_MS) {
+          console.error("Server at port", this.port, "stopped answering pings");
+          this.abandonSocket();
+        } else {
+          this.sendControl({ control: "ping" });
         }
       }
 
@@ -160,14 +301,12 @@ export class WebsocketClient {
   }
 
   public disconnect(): void {
+    this.stopped = true;
     if (this.reconnectTimer !== null) {
       window.clearInterval(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
-    if (this.socket) {
-      this.socket.close();
-      this.socket = null;
-    }
+    this.abandonSocket();
   }
 }

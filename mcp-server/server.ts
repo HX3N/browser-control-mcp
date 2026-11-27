@@ -139,6 +139,7 @@ function defineTool<Shape extends ZodRawShapeCompat>(
 const MAX_BATCH_ACTIONS = 20;
 const MAX_BATCH_WAIT_MS = 10_000;
 const BATCH_TOOL_NAME = "run-browser-actions";
+const PARENT_CHECK_INTERVAL_MS = 5000;
 
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".png": "image/png",
@@ -1626,8 +1627,22 @@ mcpServer.connect(transport).catch((err) => {
   process.exit(1);
 });
 
-process.stdin.on("close", () => {
+function shutdown() {
   browserApi.close();
   mcpServer.close();
   process.exit(0);
-});
+}
+
+process.stdin.on("end", shutdown);
+process.stdin.on("close", shutdown);
+
+const parentPid = process.ppid;
+setInterval(() => {
+  try {
+    process.kill(parentPid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+      shutdown();
+    }
+  }
+}, PARENT_CHECK_INTERVAL_MS).unref();

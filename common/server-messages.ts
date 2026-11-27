@@ -262,3 +262,15 @@ export type ServerMessage =
   | WaitForPageServerMessage;
 
 export type ServerMessageRequest = ServerMessage & { correlationId: string };
+
+export interface ConnectionWelcome {
+  control: "welcome";
+  nonce: string;
+  signature: string;
+}
+
+export interface ConnectionPong {
+  control: "pong";
+}
+
+export type ServerControlFrame = ConnectionWelcome | ConnectionPong;

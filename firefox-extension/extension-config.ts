@@ -3,7 +3,7 @@
  */
 
 import { ServerMessageRequest } from "@browser-control-mcp/common/server-messages";
-import { IMAGE_LIMIT_MB_RANGE } from "@browser-control-mcp/common/limits";
+import { IMAGE_LIMIT_MB_RANGE, PORT_SCAN_RANGE } from "@browser-control-mcp/common/limits";
 export { IMAGE_LIMIT_MB_RANGE };
 import { t } from "./i18n";
 import {
@@ -922,6 +922,17 @@ export async function setPorts(ports: number[]): Promise<void> {
   const config = await getConfig();
   config.ports = ports;
   await saveConfig(config);
+}
+
+export const MAX_SPARE_PORTS = PORT_SCAN_RANGE - 1;
+
+export function probedPorts(fixedPorts: number[], disabledPorts: number[]): number[] {
+  const spareBase = Math.max(...fixedPorts) + 1;
+  const ports = new Set(fixedPorts);
+  for (let port = spareBase; port < spareBase + MAX_SPARE_PORTS; port++) {
+    ports.add(port);
+  }
+  return [...ports].filter((port) => !disabledPorts.includes(port));
 }
 
 /**
