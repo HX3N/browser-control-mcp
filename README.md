@@ -173,8 +173,15 @@ codex mcp add browser-control \
   -- node /path/to/repo/mcp-server/dist/server.js
 ```
 
-Several sessions can run at once: each server takes the next free port and the extension keeps
-a spare slot.
+Several sessions can run at once: each server takes the next free port of the 16 from its base
+port (8089 by default), and the extension tries its configured port and the 15 above it, so a
+port held by another session never hides a later one. The extension keeps a server only after it
+answers a hello signed with the same secret key, and drops one that stops answering pings. A
+server releases its port when its client closes the pipe or exits.
+
+A command waits up to 10 seconds for the extension to connect. When the connection drops before
+the extension answers, the command fails at once and says it may already have run; the extension
+reconnects within a few seconds, and the tool can be called again.
 
 ## Development
 

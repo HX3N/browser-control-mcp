@@ -17,7 +17,8 @@ cd mcp-server && npm start
 
 `mcp-server` (MCP over stdio, WebSocket to the extension) · `firefox-extension` (MV2, runs every
 action) · `common` (shared message types and limits). Frames are HMAC-signed; each session's
-server takes the next free port and the extension keeps one spare slot.
+server takes the next free port of a 16-port range, and the extension probes all 16 and keeps a
+server only once it answers a signed hello.
 
 | File | Role |
 | --- | --- |
@@ -29,15 +30,12 @@ server takes the next free port and the extension keeps one spare slot.
 | `firefox-extension/message-handler.ts` | Executes every command; both permission gates |
 | `firefox-extension/extension-config.ts` | Tool registry, permission mode, overlay settings, storage |
 | `firefox-extension/tab-access.ts`, `tab-authorization.ts` | Permission mode, per-tab grants |
-| `firefox-extension/injected-common.ts` | Shared injected source: root walk, ref resolution, read scan, sweep easing |
+| `firefox-extension/injected-common.ts` | Shared injected source and its per-document install (`__bcmLib`): root walk, ref resolution, visibility, scroll anchor, read scan, value setter, click dispatch |
 | `firefox-extension/frames.ts` | A tab's frames, and which of them the top document cannot walk into |
-| `firefox-extension/sweep-ease.ts` | Sweep easing as a real function (scroll script, preview page) |
 | `firefox-extension/page-snapshot.ts` | Snapshot that stamps `data-bcm-ref` |
 | `firefox-extension/interaction-scripts.ts` | Click, type, key, scroll, select, execute, wait |
 | `firefox-extension/overlay-runtime.ts` | The overlay, a real function whose `toString()` is injected |
-| `firefox-extension/format-script.ts` | Re-indents a script for the overlay panel |
-| `firefox-extension/highlight-overlay.ts` | Builders that inject and drive the runtime |
-| `firefox-extension/overlay-test.html`, `overlay-test.ts` | Preview page: every effect without a server |
+| `firefox-extension/highlight-overlay.ts` | Overlay install and the builders that drive it |
 | `firefox-extension/dialog-guard.ts`, `page-events.ts` | Dialog/console guard and its per-tab reports |
 | `firefox-extension/popup.*`, `popup-messages.ts`, `options.*` | Popup, its contract, options page |
 
@@ -49,14 +47,36 @@ server takes the next free port and the extension keeps one spare slot.
 - A tool id is a storage key, not the MCP name; renaming a tool keeps its id.
 - `getConfig` fills `toolSettings` from defaults so popup and gate agree on a new tool; every
   switch lives in the popup, none in the options page.
+- `getConfig` caches per JS context and hands every caller a deep copy. Setters read storage, never
+  the cache, so none saves back a value another context changed before its `storage.onChanged`
+  arrived; that event clears the cache, so a write from the options page reaches the background.
+  A getter that reads one value reads the uncopied cache (`peekConfig`); one that hands on an
+  object or array goes through `getConfig`.
 - `<all_urls>` is the literal required host permission (`captureVisibleTab` compares it verbatim).
   The browser is no backstop; defaults stay locked.
-- A tab this session opens follows `containerPolicy`: `auto`, the default, takes the container
-  `open-browser-tab` names and falls back to the tab in front when it names none; `inherit` always
-  copies the tab in front; `fixed` pins `containerFixedId` (Zen hands a new tab the front tab's
-  container when `tabs.create` names none). Only `auto` lets the tool argument choose — the other
-  two ignore it and say so in the response. The popup lists the containers seen on open tabs, so
-  `contextualIdentities` is never asked for.
+- A tab this session opens follows `containerPolicy`: `auto` (default) takes the container
+  `open-browser-tab` names, else the front tab's; `inherit` always copies the front tab; `fixed`
+  pins `containerFixedId` (Zen gives a new tab the front tab's container when `tabs.create` names
+  none). Only `auto` lets the tool argument choose; the others say they ignored it. The popup lists
+  the containers seen on open tabs, so `contextualIdentities` is never asked for.
+- A tab this session opened stays its own until it closes or the session ends. The hold running out
+  (`holdReleaseMs`) drops only the claim and the overlay, so the tab is still listed as held and
+  its own window can still be resized.
+- The audit log lives under its own storage key (`auditLog`), not in `config`, and its writes are
+  chained: concurrent commands rewriting `config` whole would drop entries and overwrite settings.
+  The options page clears it through the background, so the clear joins that chain.
+
+**Connection**
+- A command waits `CONNECTION_WAIT_MS` for the extension. A drop rejects every pending request at
+  once and never resends one, since it may already have run; retrying is the client's call.
+- The server exits when stdin ends or closes and when its parent process is gone (polled), so an
+  orphan never holds a port.
+- A connection counts only after the server answers the extension's signed `hello` with a signed
+  `welcome`; the extension drops a server that misses pongs for `PONG_TIMEOUT_MS`.
+- The extension opens a WebSocket only to a port that answered a plain HTTP request: Firefox holds
+  back a socket to a host:port that refused one for up to 60 s, and dials one localhost socket at a
+  time.
+- Port slots are synced when the popup changes ports and when a connection closes; nothing polls.
 
 **Limits**
 - A bound the server's schema and the extension both apply lives in `common/limits.ts`. The
@@ -66,6 +86,13 @@ server takes the next free port and the extension keeps one spare slot.
 **Pages and refs**
 - Every injection goes through `runScript`, never `browser.tabs.executeScript` directly: a frozen
   page never settles, so the stall timer is the only way out.
+- Shared helpers live per document on `window.__bcmLib` and `window.__bcmOverlay`, each stamped
+  with a version hash. A builder opens with `RESOLVER_PRELUDE` (attach with its own prelude), which
+  returns `__bcmNeeds:lib` or `__bcmNeeds:overlay` when they are missing or stale; `runScript`
+  then resends once with the install code prepended. The prelude stays the first statement, so a
+  sentinel leaves no side effect; never paste the helpers' source into a builder.
+- `popup` and `options` import `extension-config`, which must not import an injected-source module
+  (`page-snapshot`, `injected-common`): both pages would bundle every script.
 - `openUrl` and `navigateTab` settle alike: `waitForCommit` then `awaitDomQuiet`. `complete` fires
   on subresources, not on render, so refs taken then die; no commit means no quiet. `verifyGuard`
   runs after it, since the guard's report lands after the commit that released the command.
@@ -82,11 +109,10 @@ server takes the next free port and the extension keeps one spare slot.
 - `expectedOrigin` is checked once, in `dispatch`: a command carrying it fails when the tab has
   left that origin, since refs taken before the move no longer describe the page.
 - Roots are walked with `__bcmRoots()`, never `document` alone. A frame that walk cannot enter is
-  injected into on its own, `executeScript({frameId})` per frame from `frames.ts`; the frame itself
-  decides that, by reaching for each ancestor's document, because a URL comparison misses a
-  sandboxed frame and a frame that navigated on its own. A frame whose own detached parent can
-  walk into it is left off the list — that parent's injection already reads it, and listing both
-  would read the document twice. `__bcmUnreachableFrames` then names only what stayed out of reach.
+  injected into on its own (`executeScript({frameId})`, list from `frames.ts`). The frame decides
+  that by reaching for each ancestor's document, since a URL comparison misses sandboxed and
+  self-navigated frames. A frame its detached parent can walk into is left off the list, or it
+  would be read twice. `__bcmUnreachableFrames` names only what stayed out of reach.
 - A ref carries its frame outside the extension (`f3e12` is `e12` in frame 3) and is split again in
   `routeFrames`, so the counter stays per document. A command acts in one document: two refs naming
   different frames are refused. A capture of an element in such a frame crops the frame element in
@@ -102,49 +128,46 @@ server takes the next free port and the extension keeps one spare slot.
   included, reports length, never value, lends no own text to its name, and a masked `<select>`
   lists no options.
 - An unscoped read past the popup's outline thresholds returns an outline; `full: true` or
-  `offset > 0` reads whole. Region refs number above `__bcmHighestRef()`. Of the controls, only
+  `offset > 0` reads whole. Region refs number above `__bcmHighestRef()`. Of the controls only
   popup triggers become regions (`aria-haspopup`, or `aria-expanded` with `aria-controls` or
-  `aria-owns`): tabs naming their panels would use up the region limit. A region's control count
-  takes in visible pointer-only controls. Slots go to shallow regions first and the list stays in
-  document order, so triggers inside a region never push out a later top region; `outlineOmitted`
-  counts what did not fit.
+  `aria-owns`), since tabs naming their panels would use up the limit. A region's control count
+  takes in visible pointer-only controls. Shallow regions get slots first and the list stays in
+  document order; `outlineOmitted` counts what did not fit.
 - A read follows what `aria-owns` or an expanded `aria-controls` points at wherever it is
   rendered, and the popups that popup opens in turn. The popup counts as hidden when an ancestor
   is `display:none`; ancestors' `visibility` is not judged, since a descendant can turn it back.
 - `controlsOnly` drops text items in `pushItem`, not in `flush`: a heading never reaches `flush`.
   That mode builds no outline.
-- `find-text-in-page` matches case-insensitively unless asked otherwise, and falls back to control
-  names (`FIND_NAME_ATTRIBUTES`) only when the rendered text matched nothing in the top document
-  and every detached frame: the text pass covers them all before the name pass starts. The script
-  therefore runs even when `browser.find.find` counted zero. A frame past a full budget still
-  runs with none left, so a match there reports that more exist. The summary keeps the browser's
-  count when no match got a ref, and says "for more" only when a document reports a match left
-  past `maxMatches` (`moreMatches`): raise it, or narrow the query once it is at
-  `FIND_MATCHES.max`.
+- `find-text-in-page` matches case-insensitively unless asked, and falls back to control names
+  (`FIND_NAME_ATTRIBUTES`) only when rendered text matched nothing in the top document and every
+  detached frame, so the script runs even when `browser.find.find` counted zero. A frame past a
+  full budget still runs with none left, so it can report that more exist. The summary keeps the
+  browser's count when no match got a ref, and says "for more" only on `moreMatches`.
 - A read reports collapsed content by label and size only, never its text.
 - Scroll positions are reported against `scrollMax`, not `scrollHeight`.
 - A synthetic Enter submits in a single-line field and inserts a line break in a multiline one
   (`__bcmMultiline`).
 - `wait-for-page` keeps its text baseline in `textBaselines` per tab and scope; a navigation drops
   it. The wait lives in the background, not in a script, because it can outlast `runScript`.
-- The watch samples the scope on uneven gaps (`settleMs`, then ×0.75 and ×1.25) and ends on a line
-  absent from the baseline that has been there three samples running, never once missing. Even
-  gaps let a spinner whose period divides them read the same every sample; a broken run is out for
-  good, since three sightings in a row come up by chance when a spinner has four frames. Removals
-  count only while nothing else is churning — a clock's first reading is missing from every sample
-  too — so text taken away beside a ticking element goes unreported, and `timeoutMs: 0` answers off
-  one sample and cannot apply the rule at all.
+- An element wait probes once, then watches inside the page in slices of `WAIT_WATCH_SLICE_MS`; a
+  slice cut short, by a navigation among others, hands over to a plain probe.
+- The watch samples on uneven gaps (`settleMs`, then ×0.75 and ×1.25), so a spinner whose period
+  divides them cannot read the same every time, and ends on a new line seen three samples running,
+  never once missing. Removals count only while nothing else churns, so text removed beside a
+  ticking element goes unreported; `timeoutMs: 0` answers off one sample and cannot apply the rule.
 
 **Overlay**
-- `overlay-runtime.ts` is injected as `overlayRuntime.toString()`, so it cannot reference module
-  scope: every value it needs arrives through `attach` options or is defined inside it. The
-  preview page calls it directly and shims `__bcmRect`.
-- Attach applies the palette and timings every call; `background.ts` reapplies on storage change.
+- `overlayRuntime.toString()` is injected inside `OVERLAY_INSTALL_CODE`, once per document, so it
+  cannot reference module scope: values arrive through `attach` options or `setMarkSvg`, and its
+  free `__bcmRect` binds to the lib's. The preview page calls it directly and shims `__bcmRect`.
+- Attach sends only options and applies the palette and timings every call; `background.ts`
+  reapplies on storage change.
 - The host lands in the page, so the quiet wait skips records that only add or remove it; counting
   our own drawing as page activity restarts the wait on every redraw.
 - Holding and acting are separate clocks: `holdReleaseMs` (popup) vs `statusResetMs`. A read
   and an `execute-js` are sent with `resetAfterMs: 0`.
-- `attendedTabId` is the tab being worked in; the tab a command leaves is drawn `resting`.
+- `attendedTabId` is the tab being worked in; the tab a command leaves is drawn `resting`, unless
+  a command still runs there (`busyTabs`).
 - Favicon mark: a link is read only when inserted, so reclaiming re-inserts it; `onTabUpdated`
   re-injects when `favIconUrl` is not ours, throttled by `MARK_RECLAIM_GAP_MS`.
 - The scroll script asks `window.__bcmOverlay.beginSwipe()` for the sweep length and glides the
@@ -162,6 +185,8 @@ server takes the next free port and the extension keeps one spare slot.
   `sessionStorage` under the same id.
 - Dialogs and console messages ride every response, and ride the thrown `ExtensionError` when a
   command fails.
+- A command asks `DIALOG_GUARD_PROBE` before sending the guard's source; a `document_start`
+  injection sends the source outright, since it may still reach the document being left.
 
 ## Adding a tool
 
@@ -171,8 +196,8 @@ server takes the next free port and the extension keeps one spare slot.
 `common/limits.ts` and `mcp-server/limits.ts`.
 
 Injected scripts are strings in template literals: escape backslashes (`\\s`), embed values
-through `jsValue()`. Add a case to `__tests__/injected-parse.test.ts` when a builder gains an
-option.
+through `jsValue()`. When a builder gains an option no test executes, add a case to
+`__tests__/injected-parse.test.ts`.
 
 ## Language
 
@@ -187,8 +212,7 @@ option.
 - Target is Zen Browser (Gecko). Compact mode hides the toolbar (`Alt+Shift+B` opens the popup);
   split view puts both tabs in `captureVisibleTab`.
 - `default_popup` means `browserAction.onClicked` never fires.
-- `setup.ps1` can install Claude Code and Codex, builds and packages the zip, then stops: the
-  secret key does not exist until the extension is installed. `sync-secret.ps1` takes that key
-  and registers Claude Code and Codex, whichever are installed. Claude Code is the primary
-  client and Codex may run alongside it. Shared
-  helpers, paths and strings live in `setup-common.ps1`, dot-sourced by both.
+- Network requests are recorded only while the network tool's switch is on.
+- `setup.ps1` builds and packages the zip and can install Claude Code and Codex; `sync-secret.ps1`
+  registers the extension's key with them once the extension is installed (README, Setup). Shared
+  helpers live in `setup-common.ps1`.
