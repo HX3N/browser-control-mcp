@@ -277,6 +277,7 @@ export class MessageHandler {
   private commitWaits: Map<number, (committed: boolean) => void> = new Map();
   private frameByRequest: WeakMap<object, number> = new WeakMap();
   private attendedTabId: number | undefined;
+  private busyTabs: Map<number, number> = new Map();
 
   private readonly onTabRemoved = (tabId: number) => {
     this.forgetTab(tabId);
@@ -371,6 +372,10 @@ export class MessageHandler {
   }
 
   public async handleDecodedMessage(req: ServerMessageRequest): Promise<void> {
+    const tabId = "tabId" in req ? req.tabId : undefined;
+    if (tabId !== undefined) {
+      this.busyTabs.set(tabId, (this.busyTabs.get(tabId) ?? 0) + 1);
+    }
     try {
       await this.dispatch(req);
     } catch (error) {
@@ -385,6 +390,18 @@ export class MessageHandler {
         }
       }
       throw error;
+    } finally {
+      if (tabId !== undefined) {
+        const left = (this.busyTabs.get(tabId) ?? 1) - 1;
+        if (left > 0) {
+          this.busyTabs.set(tabId, left);
+        } else {
+          this.busyTabs.delete(tabId);
+          if (tabId !== this.attendedTabId && this.claimedTabs.has(tabId)) {
+            await this.restOverlay(tabId);
+          }
+        }
+      }
     }
   }
 
@@ -2073,13 +2090,22 @@ export class MessageHandler {
   private async attendTab(tabId: number): Promise<void> {
     const previous = this.attendedTabId;
     this.attendedTabId = tabId;
-    if (previous === undefined || previous === tabId || !this.claimedTabs.has(previous)) {
+    if (
+      previous === undefined ||
+      previous === tabId ||
+      !this.claimedTabs.has(previous) ||
+      this.busyTabs.has(previous)
+    ) {
       return;
     }
+    await this.restOverlay(previous);
+  }
+
+  private async restOverlay(tabId: number): Promise<void> {
     try {
-      await this.runScript(previous, { code: buildRestOverlayCode(), allFrames: true, matchAboutBlank: true });
+      await this.runScript(tabId, { code: buildRestOverlayCode(), allFrames: true, matchAboutBlank: true });
     } catch (error) {
-      console.error("Could not rest the overlay on tab", previous, error);
+      console.error("Could not rest the overlay on tab", tabId, error);
     }
   }
 
@@ -2091,9 +2117,33 @@ export class MessageHandler {
     this.claimedTabs.set(
       tabId,
       setTimeout(() => {
-        void this.releaseTab(tabId);
+        void this.releaseHold(tabId);
       }, holdMs)
     );
+  }
+
+  private async releaseHold(tabId: number): Promise<void> {
+    if (!this.openedTabs.has(tabId)) {
+      await this.releaseTab(tabId);
+      return;
+    }
+    const timer = this.claimedTabs.get(tabId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    this.claimedTabs.delete(tabId);
+    if (this.attendedTabId === tabId) {
+      this.attendedTabId = undefined;
+    }
+    try {
+      await this.runScript(tabId, {
+        code: buildDetachOverlayCode(),
+        allFrames: true,
+        matchAboutBlank: true,
+      });
+    } catch (error) {
+      console.error("Could not remove the overlay from tab", tabId, error);
+    }
   }
 
   public async redrawOutlines(): Promise<void> {
@@ -2116,7 +2166,7 @@ export class MessageHandler {
       try {
         if (anyPart) {
           await this.attachOverlay(tabId, "idle", idleStatus(), undefined, {
-            resting: tabId !== this.attendedTabId,
+            resting: tabId !== this.attendedTabId && !this.busyTabs.has(tabId),
           });
         } else {
           await this.runScript(tabId, {

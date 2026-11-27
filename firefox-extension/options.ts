@@ -5,7 +5,6 @@ import {
   getSecret,
   generateSecret,
   getAuditLog,
-  clearAuditLog,
   getToolNameById,
   DEFAULT_OVERLAY_TIMINGS,
   OVERLAY_ACCENT_KEYS,
@@ -20,6 +19,7 @@ import {
 import type { OverlayAccentKey, OverlayTimings } from "./extension-config";
 import { clamp01, hexToHsv, hsvToHex } from "./color";
 import { localizeDocument, t } from "./i18n";
+import type { PopupRequest } from "./popup-messages";
 
 const MASKED_SECRET = "••••••••-••••-••••-••••-••••••••••••";
 
@@ -240,7 +240,7 @@ async function handleClearAuditLog(event: MouseEvent) {
   }
 
   try {
-    await clearAuditLog();
+    await browser.runtime.sendMessage({ kind: "clear-audit-log" } satisfies PopupRequest);
     
     // Reload the audit log display
     await loadAuditLog();

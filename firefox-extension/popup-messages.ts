@@ -89,4 +89,5 @@ export type PopupRequest =
   | { kind: "set-domain-deny-list"; domains: string[] }
   | { kind: "set-allowed-origins"; origins: string[] }
   | { kind: "authorize-tab"; tabId: number }
-  | { kind: "revoke-tab"; tabId: number };
+  | { kind: "revoke-tab"; tabId: number }
+  | { kind: "clear-audit-log" };

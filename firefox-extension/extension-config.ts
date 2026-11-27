@@ -13,6 +13,7 @@ import {
 
 const DEFAULT_WS_PORT = 8089;
 const AUDIT_LOG_SIZE_LIMIT = 100; // Maximum number of audit log entries to keep
+const AUDIT_LOG_KEY = "auditLog";
 
 // Define all available tools with their IDs and descriptions
 export interface ToolInfo {
@@ -940,22 +941,15 @@ export function probedPorts(fixedPorts: number[], disabledPorts: number[]): numb
  * @param entry The audit log entry to add
  * @returns A Promise that resolves when the entry is saved
  */
-export async function addAuditLogEntry(entry: AuditLogEntry): Promise<void> {
-  const config = await getConfig();
-  
-  if (!config.auditLog) {
-    config.auditLog = [];
-  }
-  
-  // Add the new entry at the beginning
-  config.auditLog.unshift(entry);
-  
-  // Keep only the last AUDIT_LOG_SIZE_LIMIT entries
-  if (config.auditLog.length > AUDIT_LOG_SIZE_LIMIT) {
-    config.auditLog = config.auditLog.slice(0, AUDIT_LOG_SIZE_LIMIT);
-  }
-  
-  await saveConfig(config);
+let auditLogWrites: Promise<void> = Promise.resolve();
+
+export function addAuditLogEntry(entry: AuditLogEntry): Promise<void> {
+  const write = auditLogWrites.then(async () => {
+    const auditLog = [entry, ...(await getAuditLog())].slice(0, AUDIT_LOG_SIZE_LIMIT);
+    await browser.storage.local.set({ [AUDIT_LOG_KEY]: auditLog });
+  });
+  auditLogWrites = write.catch(() => undefined);
+  return write;
 }
 
 /**
@@ -963,6 +957,11 @@ export async function addAuditLogEntry(entry: AuditLogEntry): Promise<void> {
  * @returns A Promise that resolves with the audit log entries
  */
 export async function getAuditLog(): Promise<AuditLogEntry[]> {
+  const stored = await browser.storage.local.get(AUDIT_LOG_KEY);
+  const auditLog = stored[AUDIT_LOG_KEY] as AuditLogEntry[] | undefined;
+  if (auditLog) {
+    return auditLog;
+  }
   const config = await getConfig();
   return config.auditLog || [];
 }
@@ -971,10 +970,17 @@ export async function getAuditLog(): Promise<AuditLogEntry[]> {
  * Clears the audit log
  * @returns A Promise that resolves when the audit log is cleared
  */
-export async function clearAuditLog(): Promise<void> {
-  const config = await getConfig();
-  config.auditLog = [];
-  await saveConfig(config);
+export function clearAuditLog(): Promise<void> {
+  const clear = auditLogWrites.then(async () => {
+    await browser.storage.local.set({ [AUDIT_LOG_KEY]: [] });
+    const config = await getConfig();
+    if (config.auditLog) {
+      delete config.auditLog;
+      await saveConfig(config);
+    }
+  });
+  auditLogWrites = clear.catch(() => undefined);
+  return clear;
 }
 
 /**

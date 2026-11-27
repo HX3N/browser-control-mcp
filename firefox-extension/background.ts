@@ -3,6 +3,7 @@ import { MessageHandler } from "./message-handler";
 import type { PageEventError } from "./message-handler";
 import type { ExtensionConfig } from "./extension-config";
 import {
+  clearAuditLog,
   generateSecret,
   getAllToolSettings,
   getConfig,
@@ -455,6 +456,9 @@ async function handlePopupRequest(request: PopupRequest): Promise<PopupStatus> {
     }
     case "revoke-tab":
       revokeTabAuthorization(request.tabId);
+      break;
+    case "clear-audit-log":
+      await clearAuditLog();
       break;
     default: {
       const exhaustiveCheck: never = request;

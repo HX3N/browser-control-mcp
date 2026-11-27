@@ -191,6 +191,82 @@ describe("MessageHandler", () => {
       });
     });
 
+    describe("hold release", () => {
+      type Internals = {
+        openedTabs: Set<number>;
+        claimedTabs: Map<number, unknown>;
+        touchTab(tabId: number, holdMs: number): void;
+      };
+      const internals = () => messageHandler as unknown as Internals;
+
+      const runOutHold = async () => {
+        jest.advanceTimersByTime(150);
+        await jest.advanceTimersByTimeAsync(0);
+      };
+
+      beforeEach(() => {
+        jest.useFakeTimers();
+        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([true]);
+      });
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      it("keeps a tab this session opened after its hold runs out", async () => {
+        internals().openedTabs.add(5);
+        internals().touchTab(5, 100);
+
+        await runOutHold();
+
+        expect(internals().openedTabs.has(5)).toBe(true);
+        expect(internals().claimedTabs.has(5)).toBe(false);
+      });
+
+      it("still lets the session resize its own window once the hold has run out", async () => {
+        (browser.storage.local.get as jest.Mock).mockResolvedValue({
+          config: {
+            ...defaultConfig,
+            toolSettings: { ...defaultConfig.toolSettings, "resize-browser-window": false },
+          },
+        });
+        (browser.tabs.get as jest.Mock).mockResolvedValue({ windowId: 9 });
+        (browser.windows.get as jest.Mock).mockResolvedValue({ type: "popup" });
+        (browser.windows.update as jest.Mock).mockResolvedValue({
+          width: 800,
+          height: 600,
+          left: 10,
+          top: 20,
+        });
+        internals().openedTabs.add(5);
+        internals().touchTab(5, 100);
+
+        await runOutHold();
+        await messageHandler.handleDecodedMessage({
+          cmd: "resize-window",
+          tabId: 5,
+          width: 800,
+          left: 10,
+          correlationId: "test-correlation-id",
+        });
+
+        expect(browser.windows.update).toHaveBeenCalledWith(9, {
+          width: 800,
+          left: 10,
+          state: "normal",
+        });
+      });
+
+      it("gives a user's tab back completely after its hold runs out", async () => {
+        internals().touchTab(6, 100);
+
+        await runOutHold();
+
+        expect(internals().claimedTabs.has(6)).toBe(false);
+        expect(internals().openedTabs.has(6)).toBe(false);
+      });
+    });
+
     describe("expectedOrigin", () => {
       const clickRequest: ServerMessageRequest = {
         cmd: "click-element",
