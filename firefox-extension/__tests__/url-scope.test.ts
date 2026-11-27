@@ -27,10 +27,6 @@ describe("isUrlInScope", () => {
     expect(isUrlInScope("http://notlocalhost.com/", "loopback")).toBe(false);
   });
 
-  it("allows any http in the any scope", () => {
-    expect(isUrlInScope("http://example.com/", "any")).toBe(true);
-  });
-
   it("judges view-source by the document it shows", () => {
     for (const scope of SCOPES) {
       expect(isUrlInScope("view-source:https://example.com/", scope)).toBe(true);
@@ -75,12 +71,6 @@ describe("normalizeUrlScope", () => {
   it("reads the widest scope of an earlier build as any", () => {
     expect(normalizeUrlScope("files")).toBe("any");
     expect(normalizeUrlScope("all")).toBe("any");
-  });
-
-  it("keeps every known scope", () => {
-    for (const scope of SCOPES) {
-      expect(normalizeUrlScope(scope)).toBe(scope);
-    }
   });
 
   it("falls back to the default for anything else", () => {

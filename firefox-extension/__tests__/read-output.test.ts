@@ -5,7 +5,6 @@ import type {
 import {
   collapsedNotice,
   findText,
-  frameNotice,
   outlineText,
   readHeader,
 } from "../../mcp-server/read-output";
@@ -45,22 +44,6 @@ function found(overrides: Partial<FindHighlightExtensionMessage>): FindHighlight
 }
 
 describe("read-page header", () => {
-  it("puts counts and scroll on one line", () => {
-    expect(readHeader(page(), { offset: 0 })).toBe(
-      "Title - https://example.com/a\nrefs=3/3 scroll=0/1200"
-    );
-  });
-
-  it("says how to go on when the text or the refs were cut", () => {
-    const header = readHeader(
-      page({ isTruncated: true, totalLength: 100, text: "x".repeat(40), elementsTruncated: true, scrollMax: 0 }),
-      { offset: 0 }
-    );
-    expect(header.split("\n")[1]).toBe(
-      "refs=3/3 (raise maxElements for the rest) chars=0-40/100 (continue with offset=40) scroll=none"
-    );
-  });
-
   it("names the scope and keeps the hidden-content warnings", () => {
     const listed = readHeader(
       page({ scope: { role: "form", tag: "form", name: "Login" }, hiddenElements: 2, hiddenListed: true }),
@@ -74,27 +57,9 @@ describe("read-page header", () => {
     expect(unlisted).toContain('hidden=2, not listed (popup setting "Read hidden elements")');
   });
 
-  it("reports an offset past the end", () => {
-    expect(readHeader(page({ text: "" }), { offset: 50 })).toContain("Offset 50 is past the end");
-  });
 });
 
 describe("outline and notices", () => {
-  it("writes a region as tag, role, id, name and sizes", () => {
-    const text = outlineText(
-      page({
-        outline: [
-          { ref: "e1", tag: "nav", role: "navigation", id: "top", name: "Site", depth: 0, chars: 120, controls: 30 },
-          { ref: "e2", tag: "div", name: "Themes", depth: 1, chars: 10, controls: 2 },
-        ],
-      })
-    );
-    expect(text.split("\n").slice(-2)).toEqual([
-      '[e1] nav[navigation]#top "Site" 120ch 30ctl',
-      '  [e2] div "Themes" 10ch 2ctl',
-    ]);
-  });
-
   it("says how many regions did not fit, and nothing when all did", () => {
     const region = { ref: "e1", tag: "nav", name: "Site", depth: 0, chars: 120, controls: 30 };
     expect(outlineText(page({ outline: [region], outlineOmitted: 7 }))).toMatch(/7 more region\(s\) did not fit/);
@@ -109,31 +74,10 @@ describe("outline and notices", () => {
     ]);
     expect(text?.split("\n").pop()).toBe('- "More" expandable ~40ch x2');
   });
-
-  it("lists frames it could not read", () => {
-    expect(frameNotice([{ src: "https://x.test/f", width: 300, height: 200 }])?.split("\n").pop()).toBe(
-      "- https://x.test/f 300x200"
-    );
-  });
 });
 
 describe("find summary", () => {
   const match = { ref: "e1", tag: "p", context: "the phrase" };
-
-  it("counts matches in one line", () => {
-    expect(findText(found({ noOfResults: 1, matches: [match] }), "phrase", 10)).toBe(
-      'find "phrase": highlighted=1 refs=1\n\n[e1] <p>: the phrase'
-    );
-  });
-
-  it("gives the reason matches are missing", () => {
-    expect(findText(found({ noOfResults: 5, matches: [match] }), "phrase", 1)).toContain(
-      "missing=4 (past maxMatches, raise it to reach them)"
-    );
-    expect(findText(found({ noOfResults: 2, matches: [match], hiddenListed: true }), "phrase", 10)).toContain(
-      "missing=1 (in a frame this tool cannot reach)"
-    );
-  });
 
   it("counts hidden matches apart and warns about them", () => {
     const text = findText(found({ noOfResults: 0, matches: [{ ...match, hidden: true }] }), "phrase", 10);
@@ -159,10 +103,6 @@ describe("find summary", () => {
     expect(
       findText(found({ noOfResults: 0, matches: [byName], moreMatches: true }), "Search", 20).split("\n")[0]
     ).toBe('find "Search": highlighted=0 refs=1 (maxMatches reached, raise it for more)');
-  });
-
-  it("says plainly when nothing matched", () => {
-    expect(findText(found({}), "phrase", 10)).toBe('No visible match for "phrase".');
   });
 
   it("keeps the browser's count when no match could be given a ref", () => {

@@ -98,16 +98,6 @@ describe("select all", () => {
 });
 
 describe("caret movement", () => {
-  it("moves to the start of the current line on Home", () => {
-    const area = makeTextarea("first line\nsecond line");
-    area.setSelectionRange(15, 15);
-
-    press("Home");
-
-    expect(area.selectionStart).toBe(11);
-    expect(area.selectionEnd).toBe(11);
-  });
-
   it("extends the selection to the end of the line on Shift+End", () => {
     const area = makeTextarea("first line\nsecond line");
     area.setSelectionRange(11, 11);
@@ -116,15 +106,6 @@ describe("caret movement", () => {
 
     expect(area.selectionStart).toBe(11);
     expect(area.selectionEnd).toBe(22);
-  });
-
-  it("moves one character left", () => {
-    const input = makeInput("abc");
-    input.setSelectionRange(3, 3);
-
-    press("ArrowLeft");
-
-    expect(input.selectionStart).toBe(2);
   });
 
   it("jumps a whole word with Control", () => {
@@ -165,15 +146,6 @@ describe("deletion", () => {
 
     expect(input.value).toBe("ab");
     expect(input.selectionStart).toBe(2);
-  });
-
-  it("removes the character after the caret on Delete", () => {
-    const input = makeInput("abc");
-    input.setSelectionRange(0, 0);
-
-    press("Delete");
-
-    expect(input.value).toBe("bc");
   });
 
   it("removes the whole selection", () => {

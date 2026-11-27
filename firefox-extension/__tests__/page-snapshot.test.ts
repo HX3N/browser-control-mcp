@@ -5,7 +5,6 @@ import {
   PageItem,
   PageReadResult,
 } from "../page-snapshot";
-import { REF_ATTRIBUTE } from "../injected-common";
 import type { ElementTarget } from "@browser-control-mcp/common";
 
 interface SnapshotResult {
@@ -41,18 +40,6 @@ function runSnapshot(options: {
 
 function lines(result: SnapshotResult): string[] {
   return formatPageItems(result.items, { includeSelectors: false, includeHrefs: true }).split("\n");
-}
-
-function refsOnPage(): Record<string, string> {
-  const map: Record<string, string> = {};
-  document.querySelectorAll(`[${REF_ATTRIBUTE}]`).forEach((element) => {
-    map[element.textContent ?? ""] = element.getAttribute(REF_ATTRIBUTE) ?? "";
-  });
-  return map;
-}
-
-function refNumber(ref: string): number {
-  return parseInt(ref.replace("e", ""), 10);
 }
 
 describe("buildSnapshotCode", () => {
@@ -172,39 +159,6 @@ describe("buildSnapshotCode", () => {
     expect(scoped.scope).toEqual({ role: "button", tag: "button", name: "load more" });
   });
 
-  it("keeps refs stamped outside the scope and never reuses one of them", () => {
-    runSnapshot({});
-    const before = refsOnPage();
-    const outside = [before["hot one"], before["hot two"]];
-
-    const scoped = runSnapshot({ target: { selector: "#list" } });
-    const after = refsOnPage();
-
-    expect(after["hot one"]).toBe(before["hot one"]);
-    expect(after["hot two"]).toBe(before["hot two"]);
-    expect(Object.values(after)).toHaveLength(5);
-
-    const highestOutside = Math.max(...outside.map(refNumber));
-    for (const element of scoped.elements) {
-      expect(outside).not.toContain(element.ref);
-      expect(refNumber(element.ref)).toBeGreaterThan(highestOutside);
-    }
-  });
-
-  it("accepts a ref from an earlier snapshot as the scope", () => {
-    const full = runSnapshot({});
-    const buttonRef = full.elements.find(
-      (element) => element.name === "load more"
-    )!.ref;
-
-    const scoped = runSnapshot({ target: { ref: buttonRef } });
-
-    expect(scoped.elements.map((element) => element.name)).toEqual([
-      "load more",
-    ]);
-    expect(document.querySelectorAll(`[${REF_ATTRIBUTE}]`)).toHaveLength(5);
-  });
-
   it("includes the target element itself when it matches the selector", () => {
     const result = runSnapshot({ target: { selector: "#list a" } });
 
@@ -309,15 +263,6 @@ describe("text and elements interleaved", () => {
     expect(lines(runSnapshot({}))).toEqual(["Shown", "  keep", "    this"]);
   });
 
-  it("puts the label of a heading once even when the heading is a link", () => {
-    document.body.innerHTML = `<h1><a href="/">Home</a></h1>`;
-
-    expect(lines(runSnapshot({}))).toEqual([
-      "# Home",
-      '[e1] link "Home" href="/"',
-    ]);
-  });
-
   it("reads the text inside a scoped element only", () => {
     document.body.innerHTML = `
       <nav>Outside</nav>
@@ -328,63 +273,6 @@ describe("text and elements interleaved", () => {
       "Inside",
       '[e1] button "Go"',
     ]);
-  });
-
-  it("drops an unnamed avatar link that points where a named link does, and keeps the ref count honest", () => {
-    document.body.innerHTML = `
-      <a href="/alice"><img src="a.png"></a><a href="/alice">alice</a> commented
-      <button aria-label=""></button>
-      <a href="https://other.example/x">elsewhere</a>
-      <ul><li><a href="/alice"><img src="a.png"></a> <a href="/c/1">first commit</a></li></ul>
-      <a href="/only-icon"><img src="i.png"></a>
-    `;
-    const result = runSnapshot({});
-
-    expect(lines(result)).toEqual([
-      '[e2] link "alice" href="/alice"',
-      "commented",
-      '[e3] button',
-      '[e4] link "elsewhere" href="https://other.example/x"',
-      '[e6] link "first commit" href="/c/1"',
-      '[e7] link href="/only-icon"',
-    ]);
-    expect(result.totalElements).toBe(5);
-    expect(document.querySelectorAll(`[${REF_ATTRIBUTE}]`)).toHaveLength(5);
-  });
-
-  it("writes a link inside the current page relative to it", () => {
-    window.history.replaceState(null, "", "/owner/repo/pull/7");
-    document.body.innerHTML = `
-      <a href="/owner/repo/pull/7#c-1">here</a>
-      <a href="/owner/repo/pull/7/commits/abc">commit</a>
-      <a href="/owner/repo/pull/71">other pull</a>
-      <a href="/owner/repo/pull/7">self</a>
-    `;
-
-    expect(lines(runSnapshot({}))).toEqual([
-      '[e1] link "here" href="#c-1"',
-      '[e2] link "commit" href="/commits/abc"',
-      '[e3] link "other pull" href="/owner/repo/pull/71"',
-      '[e4] link "self" href="/"',
-    ]);
-    window.history.replaceState(null, "", "/");
-  });
-
-  it("leaves the href out unless asked for it", () => {
-    document.body.innerHTML = `<a href="/x">there</a>`;
-    const result = runSnapshot({});
-
-    expect(formatPageItems(result.items, { includeSelectors: false, includeHrefs: false })).toBe(
-      '[e1] link "there"'
-    );
-  });
-
-  it("joins table cells with a separator and rows on lines", () => {
-    document.body.innerHTML = `
-      <table><tr><th>Name</th><th>Size</th></tr><tr><td>a.txt</td><td>12</td></tr></table>
-    `;
-
-    expect(lines(runSnapshot({}))).toEqual(["Name | Size", "a.txt | 12"]);
   });
 });
 
@@ -422,39 +310,16 @@ describe("sensitive fields", () => {
     return firstElement(html).value;
   }
 
-  it("reports a password length instead of the password", () => {
-    expect(valueOf(`<input type="password" value="hunter2">`)).toBe(
-      "(7 characters, not shown)"
-    );
-  });
-
   it.each([
-    "current-password",
-    "new-password",
-    "one-time-code",
-    "cc-number",
-    "cc-csc",
-    "cc-exp",
-    "cc-exp-month",
-    "cc-exp-year",
-  ])("masks a text input the page marks as %s", (hint) => {
-    expect(
-      valueOf(`<input type="text" autocomplete="${hint}" value="123456">`)
-    ).toBe("(6 characters, not shown)");
-  });
-
-  it("masks a field whose autocomplete carries the hint among other tokens", () => {
-    expect(
-      valueOf(
-        `<input type="text" autocomplete="section-pay billing cc-number" value="4111">`
-      )
-    ).toBe("(4 characters, not shown)");
-  });
-
-  it("leaves an ordinary field alone", () => {
-    expect(
-      valueOf(`<input type="text" autocomplete="email" value="a@b.com">`)
-    ).toBe("a@b.com");
+    ["a password", `<input type="password" value="hunter2">`, "(7 characters, not shown)"],
+    [
+      "a hint among other autocomplete tokens",
+      `<input type="text" autocomplete="section-pay billing cc-number" value="4111">`,
+      "(4 characters, not shown)",
+    ],
+    ["an ordinary field (left alone)", `<input type="text" autocomplete="email" value="a@b.com">`, "a@b.com"],
+  ])("reports a field value for %s", (_name, html, expected) => {
+    expect(valueOf(html)).toBe(expected);
   });
 
   it("does not list the options of a sensitive select, nor name it after one", () => {

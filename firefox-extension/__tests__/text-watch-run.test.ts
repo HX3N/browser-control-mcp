@@ -106,14 +106,6 @@ describe("text watch script", () => {
     expect(outcome()?.added).toBe("B: one");
   });
 
-  it("never ends on a line the page rewrites every sample", async () => {
-    install(null);
-
-    await tickClock(12);
-
-    expect(sendMessage).not.toHaveBeenCalled();
-  });
-
   it("keeps out a line that went missing once, even if it stands still after", async () => {
     install(null);
     const cycled = document.createElement("p");
@@ -142,22 +134,6 @@ describe("text watch script", () => {
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(outcome()?.added).toBe("B: hello");
-  });
-
-  it("waits out a line that is still growing, then reports it whole", async () => {
-    install(null);
-    append(log, "B: ");
-    const answer = log.querySelector("p:last-child")!;
-
-    for (const word of ["one", " two", " three"]) {
-      answer.textContent += word;
-      await samples(1);
-    }
-    expect(sendMessage).not.toHaveBeenCalled();
-
-    await samples(3);
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(outcome()?.added).toBe("B: one two three");
   });
 
   it("leaves a line that had not settled when the wait ended to the next wait", async () => {

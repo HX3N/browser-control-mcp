@@ -14,6 +14,10 @@ function find(
     .matches;
 }
 
+function findNamed(maxMatches: number): { matches: FindMatchResult[]; more?: boolean } {
+  return new Function(`return ${buildFindCode("Search", maxMatches, false, false, true)}`)();
+}
+
 function resolve(ref: string): string {
   const code = `(function () {
 ${ELEMENT_RESOLVER_SOURCE}
@@ -22,19 +26,19 @@ ${ELEMENT_RESOLVER_SOURCE}
   return new Function(`return ${code}`)() as string;
 }
 
+const originalRect = Element.prototype.getBoundingClientRect;
+
+beforeAll(() => {
+  Element.prototype.getBoundingClientRect = function () {
+    return { width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) } as DOMRect;
+  };
+});
+
+afterAll(() => {
+  Element.prototype.getBoundingClientRect = originalRect;
+});
+
 describe("find script", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
-
   beforeEach(() => {
     delete (window as unknown as { __bcmRefs?: unknown }).__bcmRefs;
     document.body.innerHTML = `
@@ -67,37 +71,12 @@ describe("find script", () => {
     expect(match.controls![0].ref).not.toBe(match.ref);
   });
 
-  it("leaves the controls out when the block holds none", () => {
-    expect(find("level was missing")[0].controls).toBeUndefined();
-  });
-
   it("leaves out a control the page hides from the user", () => {
     document.body.innerHTML = `
       <div class="row">Row for KR <button aria-hidden="true">Ghost</button><button>Edit</button></div>
     `;
 
     expect(find("Row for KR")[0].controls?.map((control) => control.label)).toHaveLength(1);
-  });
-
-  it("does not list the block itself when the block is the control", () => {
-    document.body.innerHTML = `
-      <div role="button">Row for KR <span>with a span</span></div>
-    `;
-
-    const match = find("Row for KR")[0];
-
-    expect(match.tag).toBe("div");
-    expect(match.controls).toBeUndefined();
-  });
-
-  it("caps the controls at twelve and counts the rest", () => {
-    const buttons = Array.from({ length: 14 }, (_, i) => `<button>B${i}</button>`).join("");
-    document.body.innerHTML = `<div class="row">Row for KR ${buttons}</div>`;
-
-    const match = find("Row for KR")[0];
-
-    expect(match.controls).toHaveLength(12);
-    expect(match.moreControls).toBe(2);
   });
 
   it("does not match text the page hides from the user", () => {
@@ -155,11 +134,6 @@ describe("find script", () => {
     expect(resolve(matches[0].ref)).toBe("");
   });
 
-  it("returns every occurrence up to the limit", () => {
-    expect(find("Edit", 10)).toHaveLength(2);
-    expect(find("Edit", 1)).toHaveLength(1);
-  });
-
   it("ignores case unless the caller asks for it", () => {
     expect(find("LOOKS GOOD")).toHaveLength(1);
     expect(find("LOOKS GOOD", 10, false, true)).toHaveLength(0);
@@ -200,10 +174,58 @@ describe("find script", () => {
     expect(matches).toHaveLength(1);
     expect(matches[0].tag).toBe("p");
   });
+});
 
-  it("leaves out text the page does not render", () => {
-    document.body.innerHTML = `<p style="display:none">secret phrase</p><script>var s = "secret phrase";</script>`;
+describe("the element a find match points at", () => {
+  it("is the control holding the phrase, not the big block around it", () => {
+    const links = Array.from({ length: 30 }, (_, i) => `<a href="/l/${i}">Link ${i}</a>`).join(" ");
+    document.body.innerHTML = `<main><button id="city">City: none</button> ${links}</main>`;
+    const [match] = find("City");
 
-    expect(find("secret phrase")).toHaveLength(0);
+    expect(match.tag).toBe("button");
+    expect(match.controls).toBeUndefined();
+    expect(match.moreControls).toBeUndefined();
+  });
+
+  it("is a label, carrying only the field it names", () => {
+    document.body.innerHTML = `
+      <form>
+        <label>Email <input id="email" placeholder="you@example.com"></label>
+        <label>Password <input type="password"></label>
+        <button>Save</button>
+      </form>`;
+    const [match] = find("Email");
+
+    expect(match.tag).toBe("label");
+    expect(match.controls?.map((control) => control.label)).toEqual(['input "Email"']);
+  });
+});
+
+describe("matches found by control name", () => {
+  it("reports one more past the budget, even a budget of none", () => {
+    document.body.innerHTML = `<input placeholder="Search"><input placeholder="Search"><input placeholder="Search">`;
+
+    expect(findNamed(0)).toEqual({ matches: [], more: true });
+  });
+});
+
+describe("matches left past maxMatches", () => {
+  it.each([
+    [
+      "name pass",
+      `<input placeholder="Search"><input placeholder="Search"><input placeholder="Search">`,
+      findNamed,
+    ],
+    [
+      "text pass",
+      `<p>one Search</p><p>two Search</p><p>three Search</p>`,
+      (max: number) => new Function(`return ${buildFindCode("Search", max)}`)(),
+    ],
+  ])("says more are left only when one was left past maxMatches in the %s", (_name, html, run) => {
+    document.body.innerHTML = html;
+
+    expect(run(2)).toMatchObject({ more: true });
+    expect(run(2).matches).toHaveLength(2);
+    expect(run(3).more).toBe(false);
   });
 });

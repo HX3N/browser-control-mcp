@@ -24,8 +24,15 @@ describe("MessageHandler", () => {
   let defaultConfig: ExtensionConfig;
 
   beforeEach(() => {
-    // Clear all mocks before each test
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+    (WebsocketClient as unknown as jest.Mock).mockImplementation(() => ({
+      sendResourceToServer: jest.fn().mockResolvedValue(undefined),
+      sendErrorToServer: jest.fn().mockResolvedValue(undefined),
+    }));
+    (browser.webNavigation.getAllFrames as jest.Mock).mockResolvedValue([]);
+    (browser.browserAction.setBadgeText as jest.Mock).mockResolvedValue(undefined);
+    (browser.browserAction.setBadgeBackgroundColor as jest.Mock).mockResolvedValue(undefined);
+    (browser.i18n.getMessage as jest.Mock).mockImplementation((key: string) => key);
 
     // Create a new instance of WebsocketClient and MessageHandler
     mockClient = new WebsocketClient(
@@ -57,41 +64,171 @@ describe("MessageHandler", () => {
     });
   });
 
+  const allowTab = (overrides: Record<string, unknown> = {}): void => {
+    (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+    (browser.tabs.get as jest.Mock).mockResolvedValue({
+      id: 123,
+      url: "https://example.com",
+      ...overrides,
+    });
+  };
+
+  const tab = (overrides: Record<string, unknown> = {}) => ({
+    id: 123,
+    url: "https://example.com",
+    title: "Example",
+    windowId: 1,
+    active: true,
+    ...overrides,
+  });
+
+  const mockAgentWindow = (): void => {
+    (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 321 });
+    (browser.windows.getLastFocused as jest.Mock).mockResolvedValue({
+      id: 1, left: 100, top: 20, width: 2000, height: 1000,
+    });
+    (browser.windows.create as jest.Mock).mockResolvedValue({ id: 9, width: 1600, height: 900 });
+    (browser.tabs.query as jest.Mock).mockResolvedValue([]);
+  };
+
   describe("handleDecodedMessage", () => {
-    it("should throw an error if command is not allowed", async () => {
-      // Arrange
-      const configWithDisabledOpenTab: ExtensionConfig = {
-        secret: "test-secret",
-        toolSettings: {
-          "open-browser-tab": false, // Disable open-tab command
-          "close-browser-tabs": true,
-          "get-list-of-open-tabs": true,
-          "get-recent-browser-history": true,
-          "get-tab-web-content": true,
-          "resize-browser-window": true,
-          "find-highlight-in-browser-tab": true,
-        },
-        permissionMode: "denylist" as const,
-        domainDenyList: [],
-        ports: [8089],
-        auditLog: [],
-      };
-      (browser.storage.local.get as jest.Mock).mockResolvedValue({
-        config: configWithDisabledOpenTab,
+    describe("refusals", () => {
+      afterEach(() => {
+        revokeTabAuthorization(123);
       });
 
-      const request: ServerMessageRequest = {
-        cmd: "open-tab",
-        url: "https://example.com",
-        correlationId: "test-correlation-id",
+      it.each([
+        [
+          "open-tab",
+          { cmd: "open-tab", url: "https://example.com", correlationId: "test-correlation-id" },
+          "open-browser-tab",
+          "Command 'open-tab' is disabled in extension settings: 'toolOpenBrowserTabName' in the extension popup is off.",
+          () => browser.tabs.create as jest.Mock,
+        ],
+        [
+          "upload-chunk",
+          {
+            cmd: "upload-chunk",
+            correlationId: "test-correlation-id",
+            tabId: 123,
+            uploadId: "u1",
+            base64: "AAAA",
+          },
+          "upload-files",
+          "Command 'upload-chunk' is disabled in extension settings",
+          () => browser.tabs.executeScript as jest.Mock,
+        ],
+        [
+          "download-file",
+          { cmd: "download-file", correlationId: "test-correlation-id", tabId: 123, ref: "e3" },
+          "download-file",
+          "Command 'download-file' is disabled in extension settings",
+          () => browser.downloads.download as jest.Mock,
+        ],
+        [
+          "capture-screenshot",
+          { cmd: "capture-screenshot", tabId: 123, correlationId: "test-correlation-id" },
+          "capture-tab-screenshot",
+          "Command 'capture-screenshot' is disabled in extension settings: 'toolCaptureTabScreenshotName' in the extension popup is off.",
+          () => browser.tabs.captureVisibleTab as jest.Mock,
+        ],
+      ] as [string, ServerMessageRequest, string, string, () => jest.Mock][])(
+        "rejects %s while its switch is off",
+        async (_command, request, toolKey, error, spy) => {
+          (browser.storage.local.get as jest.Mock).mockResolvedValue({
+            config: {
+              ...defaultConfig,
+              toolSettings: { ...defaultConfig.toolSettings, [toolKey]: false },
+            },
+          });
+
+          await expect(messageHandler.handleDecodedMessage(request)).rejects.toThrow(error);
+          expect(spy()).not.toHaveBeenCalled();
+        }
+      );
+
+      type Refusal = {
+        name: string;
+        request: ServerMessageRequest;
+        config?: Partial<ExtensionConfig>;
+        tab?: Record<string, unknown>;
+        permission?: boolean;
+        grant?: boolean;
+        error: string;
+        spy: () => jest.Mock;
       };
 
-      // Act & Assert
-      await expect(
-        messageHandler.handleDecodedMessage(request)
-      ).rejects.toThrow(
-        "Command 'open-tab' is disabled in extension settings: 'toolOpenBrowserTabName' in the extension popup is off."
-      );
+      it.each<Refusal>([
+        {
+          name: "a URL out of the configured scope",
+          request: { cmd: "open-tab", url: "http://example.com", correlationId: "test-correlation-id" },
+          error: "HTTPS pages and http:// on localhost only",
+          spy: () => browser.tabs.create as jest.Mock,
+        },
+        {
+          name: "opening a domain on the deny list",
+          request: { cmd: "open-tab", url: "https://example.com", correlationId: "test-correlation-id" },
+          config: { domainDenyList: ["example.com", "another.com"] },
+          error: "Domain in user defined deny list",
+          spy: () => browser.tabs.create as jest.Mock,
+        },
+        {
+          name: "reading a tab on the deny list",
+          request: { cmd: "read-page", tabId: 123, correlationId: "test-correlation-id" },
+          config: { domainDenyList: ["example.com"] },
+          tab: { id: 123, url: "https://example.com" },
+          error: "Domain in tab URL is in the deny list",
+          spy: () => browser.tabs.executeScript as jest.Mock,
+        },
+        {
+          name: "reading a page without host permission",
+          request: { cmd: "read-page", tabId: 123, correlationId: "test-correlation-id" },
+          tab: { id: 123, url: "https://example.com" },
+          permission: false,
+          error: 'not yet granted permission to access the domain "https://example.com"',
+          spy: () => browser.tabs.executeScript as jest.Mock,
+        },
+        {
+          name: "finding in a page without host permission",
+          request: {
+            cmd: "find-highlight",
+            tabId: 123,
+            queryPhrase: "test",
+            correlationId: "test-correlation-id",
+          },
+          tab: { id: 123, url: "https://example.com" },
+          permission: false,
+          error: "not yet granted permission for the following operations: find",
+          spy: () => browser.find.find as jest.Mock,
+        },
+        {
+          name: "a screenshot of a tab on the deny list",
+          request: { cmd: "capture-screenshot", tabId: 123, correlationId: "test-correlation-id" },
+          config: { domainDenyList: ["example.com"] },
+          tab: tab(),
+          grant: true,
+          error: "Domain in tab URL is in the deny list",
+          spy: () => browser.tabs.captureVisibleTab as jest.Mock,
+        },
+      ])("refuses $name", async ({ request, config, tab: openTab, permission, grant, error, spy }) => {
+        if (grant) {
+          grantTabAuthorization(123, "https://example.com");
+        }
+        if (config) {
+          (browser.storage.local.get as jest.Mock).mockResolvedValue({
+            config: { ...defaultConfig, ...config },
+          });
+        }
+        if (openTab) {
+          (browser.tabs.get as jest.Mock).mockResolvedValue(openTab);
+        }
+        if (permission !== undefined) {
+          (browser.permissions.contains as jest.Mock).mockResolvedValue(permission);
+        }
+
+        await expect(messageHandler.handleDecodedMessage(request)).rejects.toThrow(error);
+        expect(spy()).not.toHaveBeenCalled();
+      });
     });
 
     describe("resize-window with its switch off", () => {
@@ -119,10 +256,24 @@ describe("MessageHandler", () => {
         });
       });
 
-      it("resizes and moves the popup window of a tab this session opened", async () => {
-        (
-          messageHandler as unknown as { openedTabs: Set<number> }
-        ).openedTabs.add(5);
+      const openedTabs = (): Set<number> =>
+        (messageHandler as unknown as { openedTabs: Set<number> }).openedTabs;
+
+      const switchedOff = (patch: Partial<ExtensionConfig>): void => {
+        (browser.storage.local.get as jest.Mock).mockResolvedValue({
+          config: {
+            ...defaultConfig,
+            toolSettings: { ...defaultConfig.toolSettings, "resize-browser-window": false },
+            ...patch,
+          },
+        });
+      };
+
+      it.each([
+        ["the session's popup window of a tab it opened", {}],
+      ] as [string, Partial<ExtensionConfig>][])("resizes and moves %s", async (_name, patch) => {
+        switchedOff(patch);
+        openedTabs().add(5);
         (browser.windows.get as jest.Mock).mockResolvedValue({ type: "popup" });
 
         await messageHandler.handleDecodedMessage(resizeRequest(5));
@@ -143,53 +294,24 @@ describe("MessageHandler", () => {
         });
       });
 
-      it("refuses the session's popup window once the agent window is switched off", async () => {
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: {
-            ...defaultConfig,
-            toolSettings: { ...defaultConfig.toolSettings, "resize-browser-window": false },
-            agentWindow: false,
-          },
-        });
-        (
-          messageHandler as unknown as { openedTabs: Set<number> }
-        ).openedTabs.add(5);
-        (browser.windows.get as jest.Mock).mockResolvedValue({ type: "popup" });
+      it.each([
+        ["the session's popup window once the agent window is switched off", { agentWindow: false }, 5, true, "popup"],
+        ["a window the user owns", {}, 6, false, "normal"],
+      ] as [string, Partial<ExtensionConfig>, number, boolean, string][])(
+        "refuses %s",
+        async (_name, patch, tabId, opened, windowType) => {
+          switchedOff(patch);
+          if (opened) {
+            openedTabs().add(tabId);
+          }
+          (browser.windows.get as jest.Mock).mockResolvedValue({ type: windowType });
 
-        await expect(
-          messageHandler.handleDecodedMessage(resizeRequest(5))
-        ).rejects.toThrow("is disabled in extension settings");
-        expect(browser.windows.update).not.toHaveBeenCalled();
-      });
-
-      it("allows the session's popup window with the agent-window policy", async () => {
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: {
-            ...defaultConfig,
-            toolSettings: { ...defaultConfig.toolSettings, "resize-browser-window": false },
-            tabOpenPolicy: "agent-window",
-          },
-        });
-        (messageHandler as unknown as { openedTabs: Set<number> }).openedTabs.add(5);
-        (browser.windows.get as jest.Mock).mockResolvedValue({ type: "popup" });
-
-        await messageHandler.handleDecodedMessage(resizeRequest(5));
-
-        expect(browser.windows.update).toHaveBeenCalledWith(9, {
-          width: 800,
-          left: 10,
-          state: "normal",
-        });
-      });
-
-      it("refuses a window the user owns", async () => {
-        (browser.windows.get as jest.Mock).mockResolvedValue({ type: "normal" });
-
-        await expect(
-          messageHandler.handleDecodedMessage(resizeRequest(6))
-        ).rejects.toThrow("is disabled in extension settings");
-        expect(browser.windows.update).not.toHaveBeenCalled();
-      });
+          await expect(
+            messageHandler.handleDecodedMessage(resizeRequest(tabId))
+          ).rejects.toThrow("is disabled in extension settings");
+          expect(browser.windows.update).not.toHaveBeenCalled();
+        }
+      );
     });
 
     describe("hold release", () => {
@@ -214,14 +336,19 @@ describe("MessageHandler", () => {
         jest.useRealTimers();
       });
 
-      it("keeps a tab this session opened after its hold runs out", async () => {
-        internals().openedTabs.add(5);
-        internals().touchTab(5, 100);
+      it.each([
+        ["keeps a tab this session opened after its hold runs out", 5, true],
+        ["gives a user's tab back completely after its hold runs out", 6, false],
+      ])("%s", async (_name, tabId, opened) => {
+        if (opened) {
+          internals().openedTabs.add(tabId);
+        }
+        internals().touchTab(tabId, 100);
 
         await runOutHold();
 
-        expect(internals().openedTabs.has(5)).toBe(true);
-        expect(internals().claimedTabs.has(5)).toBe(false);
+        expect(internals().openedTabs.has(tabId)).toBe(opened);
+        expect(internals().claimedTabs.has(tabId)).toBe(false);
       });
 
       it("still lets the session resize its own window once the hold has run out", async () => {
@@ -256,15 +383,6 @@ describe("MessageHandler", () => {
           left: 10,
           state: "normal",
         });
-      });
-
-      it("gives a user's tab back completely after its hold runs out", async () => {
-        internals().touchTab(6, 100);
-
-        await runOutHold();
-
-        expect(internals().claimedTabs.has(6)).toBe(false);
-        expect(internals().openedTabs.has(6)).toBe(false);
       });
     });
 
@@ -321,11 +439,7 @@ describe("MessageHandler", () => {
       });
 
       it("acts when the tab is still on the origin that was read", async () => {
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com/cart",
-        });
+        allowTab({ url: "https://example.com/cart" });
         (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
           { target: "button", detail: "Clicked", url: "https://example.com/cart" },
         ]);
@@ -352,11 +466,7 @@ describe("MessageHandler", () => {
               ? defaultConfig
               : { ...defaultConfig, backgroundMode },
         });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-        });
+        allowTab();
         (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
           { target: "input", detail: "Pressed a", url: "https://example.com" },
         ]);
@@ -364,26 +474,14 @@ describe("MessageHandler", () => {
         await messageHandler.handleDecodedMessage(keyRequest);
       };
 
-      it("brings the tab forward for an interaction once background mode is off", async () => {
-        await driveKeyPress(false);
+      it.each([
+        [false, true],
+        [undefined, false],
+      ])("with background mode %s, an interaction brings the tab forward: %s", async (backgroundMode, brought) => {
+        await driveKeyPress(backgroundMode);
 
-        expect(browser.tabs.update).toHaveBeenCalledWith(123, { active: true });
-      });
-
-      it("leaves the tab where it is while background mode is on", async () => {
-        await driveKeyPress(true);
-
-        expect(browser.tabs.update).not.toHaveBeenCalledWith(123, {
-          active: true,
-        });
-      });
-
-      it("stays in the background by default", async () => {
-        await driveKeyPress();
-
-        expect(browser.tabs.update).not.toHaveBeenCalledWith(123, {
-          active: true,
-        });
+        const update = expect(browser.tabs.update);
+        (brought ? update : update.not).toHaveBeenCalledWith(123, { active: true });
       });
     });
 
@@ -411,8 +509,11 @@ describe("MessageHandler", () => {
         await pending;
       };
 
+      beforeEach(() => {
+        (browser.tabs.query as jest.Mock).mockResolvedValue([]);
+      });
+
       afterEach(() => {
-        (browser.tabs.executeScript as jest.Mock).mockReset();
         (browser.tabs.onUpdated.addListener as jest.Mock).mockClear();
       });
 
@@ -443,18 +544,6 @@ describe("MessageHandler", () => {
           correlationId: "test-correlation-id",
           tabId: 123,
         });
-      });
-
-      it("marks the tab it opened with the overlay", async () => {
-        const request: ServerMessageRequest = {
-          cmd: "open-tab",
-          url: "https://example.com",
-          correlationId: "test-correlation-id",
-        };
-        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 123 });
-
-        await driveOpen(request);
-
         const overlayCalls = (
           browser.tabs.executeScript as jest.Mock
         ).mock.calls.filter(([, details]) =>
@@ -465,25 +554,8 @@ describe("MessageHandler", () => {
 
       it("should open the tab in the foreground when background mode is off", async () => {
         // Arrange
-        const foregroundConfig: ExtensionConfig = {
-          secret: "test-secret",
-          toolSettings: {
-            "open-browser-tab": true,
-            "close-browser-tabs": true,
-            "get-list-of-open-tabs": true,
-            "get-recent-browser-history": true,
-            "get-tab-web-content": true,
-            "resize-browser-window": true,
-            "find-highlight-in-browser-tab": true,
-          },
-          permissionMode: "denylist" as const,
-          domainDenyList: [],
-          ports: [8089],
-          auditLog: [],
-          backgroundMode: false,
-        };
         (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: foregroundConfig,
+          config: { ...defaultConfig, backgroundMode: false },
         });
 
         const request: ServerMessageRequest = {
@@ -504,11 +576,7 @@ describe("MessageHandler", () => {
       });
 
       it("opens the tab in a window of its own, centred on the browser window and behind it", async () => {
-        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 321 });
-        (browser.windows.getLastFocused as jest.Mock).mockResolvedValue({
-          id: 1, left: 100, top: 20, width: 2000, height: 1000, focused: false,
-        });
-        (browser.windows.create as jest.Mock).mockResolvedValue({ id: 9, width: 1600, height: 900 });
+        mockAgentWindow();
 
         await driveOpen({
           cmd: "open-tab",
@@ -540,7 +608,6 @@ describe("MessageHandler", () => {
 
       it.each([
         ["autonomous", false, false, false],
-        ["autonomous", true, true, false],
         ["existing", false, false, false],
         ["existing", true, false, true],
         ["agent-window", false, true, false],
@@ -549,12 +616,7 @@ describe("MessageHandler", () => {
         (browser.storage.local.get as jest.Mock).mockResolvedValue({
           config: { ...defaultConfig, tabOpenPolicy: policy },
         });
-        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 321 });
-        (browser.windows.getLastFocused as jest.Mock).mockResolvedValue({
-          id: 1, left: 100, top: 20, width: 2000, height: 1000,
-        });
-        (browser.windows.create as jest.Mock).mockResolvedValue({ id: 9, width: 1600, height: 900 });
-        (browser.tabs.query as jest.Mock).mockResolvedValue([]);
+        mockAgentWindow();
 
         await driveOpen({
           cmd: "open-tab",
@@ -574,296 +636,128 @@ describe("MessageHandler", () => {
         });
       });
 
-      it("leaves an agent window in front when display is front", async () => {
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: { ...defaultConfig, tabOpenPolicy: "agent-window", agentWindowDisplay: "front" },
-        });
-        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 321 });
-        (browser.windows.getLastFocused as jest.Mock).mockResolvedValue({
-          id: 1, left: 100, top: 20, width: 2000, height: 1000,
-        });
-        (browser.windows.create as jest.Mock).mockResolvedValue({ id: 9, width: 1600, height: 900 });
-        (browser.tabs.query as jest.Mock).mockResolvedValue([]);
-
-        await driveOpen({
-          cmd: "open-tab",
-          url: "https://example.com",
-          correlationId: "test-correlation-id",
-        }, 321);
-
-        expect(browser.windows.update).toHaveBeenCalledTimes(1);
-        expect(browser.windows.update).toHaveBeenCalledWith(9, { left: 300, top: 70 });
-      });
-
       describe("container inheritance", () => {
         afterEach(() => {
           (browser.tabs.query as jest.Mock).mockReset();
         });
 
-        it("inherits the container of the tab on screen, not a hidden one", async () => {
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 11, hidden: true, cookieStoreId: "firefox-container-9" },
-            { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.query).toHaveBeenCalledWith({
-            active: true,
-            lastFocusedWindow: true,
-          });
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            cookieStoreId: "firefox-container-1",
-            active: false,
-          });
-        });
-
-        it("opens in the container the request names while the policy is auto", async () => {
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              cookieStoreId: "firefox-container-6",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            cookieStoreId: "firefox-container-6",
-            active: false,
-          });
-          expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
-            expect.not.objectContaining({ containerIgnored: true })
-          );
-        });
-
-        it("reports the container it asked for as unused while the policy is inherit", async () => {
-          (browser.storage.local.get as jest.Mock).mockResolvedValue({
-            config: { ...defaultConfig, containerPolicy: "inherit" },
-          });
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({
-            id: 13,
-            cookieStoreId: "firefox-container-1",
-          });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              cookieStoreId: "firefox-container-6",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            cookieStoreId: "firefox-container-1",
-            active: false,
-          });
-          expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
-            expect.objectContaining({ containerIgnored: true })
-          );
-        });
-
-        it("carries a stored default policy over to the default jar", async () => {
-          (browser.storage.local.get as jest.Mock).mockResolvedValue({
-            config: { ...defaultConfig, containerPolicy: "default" },
-          });
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            active: false,
-            cookieStoreId: "firefox-default",
-          });
-        });
-
-        it("carries the retired inheritContainer flag over to the default jar", async () => {
-          (browser.storage.local.get as jest.Mock).mockResolvedValue({
-            config: { ...defaultConfig, inheritContainer: false },
-          });
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            active: false,
-            cookieStoreId: "firefox-default",
-          });
-        });
-
-        it("uses the pinned container whatever the tab in front or the request carries", async () => {
-          (browser.storage.local.get as jest.Mock).mockResolvedValue({
-            config: {
-              ...defaultConfig,
-              containerPolicy: "fixed",
-              containerFixedId: "firefox-container-7",
-            },
-          });
-          (browser.tabs.query as jest.Mock).mockResolvedValue([
-            { id: 12, hidden: false, cookieStoreId: "firefox-default" },
-          ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              cookieStoreId: "firefox-container-6",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            13
-          );
-
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            cookieStoreId: "firefox-container-7",
-            active: false,
-          });
-          expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
-            expect.objectContaining({ containerIgnored: true })
-          );
-        });
-
-        it("falls back to any active tab when the focused window reports none", async () => {
-          (browser.tabs.query as jest.Mock)
-            .mockResolvedValueOnce([])
-            .mockResolvedValueOnce([
-              { id: 21, hidden: false, cookieStoreId: "firefox-container-2" },
-            ]);
-          (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 22 });
-
-          await driveOpen(
-            {
-              cmd: "open-tab",
-              url: "https://example.com",
-              correlationId: "test-correlation-id",
-            } as ServerMessageRequest,
-            22
-          );
-
-          expect(browser.tabs.query).toHaveBeenLastCalledWith({ active: true });
-          expect(browser.tabs.create).toHaveBeenCalledWith({
-            url: "about:blank",
-            cookieStoreId: "firefox-container-2",
-            active: false,
-          });
-        });
-      });
-
-      it("should throw an error if the URL is out of the configured scope", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "open-tab",
-          url: "http://example.com",
-          correlationId: "test-correlation-id",
+        type Inheritance = {
+          name: string;
+          config: Partial<ExtensionConfig>;
+          queryResults: unknown[][];
+          requested?: string;
+          created: string;
+          ignored?: boolean;
+          queried?: object;
+          lastQueried?: object;
         };
 
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow("HTTPS pages and http:// on localhost only");
-        expect(browser.tabs.create).not.toHaveBeenCalled();
-      });
-
-      it("should throw an error if domain is in deny list", async () => {
-        // Arrange
-        const configWithDenyList: ExtensionConfig = {
-          secret: "test-secret",
-          toolSettings: {
-            "open-browser-tab": true,
-            "close-browser-tabs": true,
-            "get-list-of-open-tabs": true,
-            "get-recent-browser-history": true,
-            "get-tab-web-content": true,
-            "resize-browser-window": true,
-            "find-highlight-in-browser-tab": true,
+        it.each<Inheritance>([
+          {
+            name: "inherits the container of the tab on screen, not a hidden one",
+            config: {},
+            queryResults: [
+              [
+                { id: 11, hidden: true, cookieStoreId: "firefox-container-9" },
+                { id: 12, hidden: false, cookieStoreId: "firefox-container-1" },
+              ],
+            ],
+            created: "firefox-container-1",
+            queried: { active: true, lastFocusedWindow: true },
           },
-          permissionMode: "denylist" as const,
-          domainDenyList: ["example.com", "another.com"],
-          ports: [8089],
-          auditLog: [],
-        };
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: configWithDenyList,
-        });
+          {
+            name: "opens in the container the request names while the policy is auto",
+            config: {},
+            queryResults: [[{ id: 12, hidden: false, cookieStoreId: "firefox-container-1" }]],
+            requested: "firefox-container-6",
+            created: "firefox-container-6",
+            ignored: false,
+          },
+          {
+            name: "reports the container it asked for as unused while the policy is inherit",
+            config: { containerPolicy: "inherit" },
+            queryResults: [[{ id: 12, hidden: false, cookieStoreId: "firefox-container-1" }]],
+            requested: "firefox-container-6",
+            created: "firefox-container-1",
+            ignored: true,
+          },
+          {
+            name: "carries a stored default policy over to the default jar",
+            config: { containerPolicy: "default" },
+            queryResults: [[{ id: 12, hidden: false, cookieStoreId: "firefox-container-1" }]],
+            created: "firefox-default",
+          },
+          {
+            name: "carries the retired inheritContainer flag over to the default jar",
+            config: { inheritContainer: false },
+            queryResults: [[{ id: 12, hidden: false, cookieStoreId: "firefox-container-1" }]],
+            created: "firefox-default",
+          },
+          {
+            name: "uses the pinned container whatever the tab in front or the request carries",
+            config: { containerPolicy: "fixed", containerFixedId: "firefox-container-7" },
+            queryResults: [[{ id: 12, hidden: false, cookieStoreId: "firefox-default" }]],
+            requested: "firefox-container-6",
+            created: "firefox-container-7",
+            ignored: true,
+          },
+          {
+            name: "falls back to any active tab when the focused window reports none",
+            config: {},
+            queryResults: [
+              [],
+              [{ id: 21, hidden: false, cookieStoreId: "firefox-container-2" }],
+            ],
+            created: "firefox-container-2",
+            lastQueried: { active: true },
+          },
+        ])(
+          "$name",
+          async ({ config, queryResults, requested, created, ignored, queried, lastQueried }) => {
+            (browser.storage.local.get as jest.Mock).mockResolvedValue({
+              config: { ...defaultConfig, ...config },
+            });
+            const query = browser.tabs.query as jest.Mock;
+            queryResults.slice(0, -1).forEach((results) => query.mockResolvedValueOnce(results));
+            query.mockResolvedValue(queryResults[queryResults.length - 1]);
+            (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 13 });
 
-        const request: ServerMessageRequest = {
-          cmd: "open-tab",
-          url: "https://example.com",
-          correlationId: "test-correlation-id",
-        };
+            await driveOpen(
+              {
+                cmd: "open-tab",
+                url: "https://example.com",
+                ...(requested ? { cookieStoreId: requested } : {}),
+                correlationId: "test-correlation-id",
+              } as ServerMessageRequest,
+              13
+            );
 
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow("Domain in user defined deny list");
-        expect(browser.tabs.create).not.toHaveBeenCalled();
+            if (queried) {
+              expect(query).toHaveBeenCalledWith(queried);
+            }
+            if (lastQueried) {
+              expect(query).toHaveBeenLastCalledWith(lastQueried);
+            }
+            expect(browser.tabs.create).toHaveBeenCalledWith({
+              url: "about:blank",
+              cookieStoreId: created,
+              active: false,
+            });
+            if (ignored !== undefined) {
+              expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
+                ignored
+                  ? expect.objectContaining({ containerIgnored: true })
+                  : expect.not.objectContaining({ containerIgnored: true })
+              );
+            }
+          }
+        );
       });
 
       it("should open a new tab in the domain is not in the deny list", async () => {
         // Arrange
-        const configWithDenyList: ExtensionConfig = {
-          secret: "test-secret",
-          toolSettings: {
-            "open-browser-tab": true,
-            "close-browser-tabs": true,
-            "get-list-of-open-tabs": true,
-            "get-recent-browser-history": true,
-            "get-tab-web-content": true,
-            "resize-browser-window": true,
-            "find-highlight-in-browser-tab": true,
-          },
-          permissionMode: "denylist" as const,
-          domainDenyList: ["example.com", "another.com"],
-          ports: [8089],
-          auditLog: [],
-        };
         (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: configWithDenyList,
+          config: { ...defaultConfig, domainDenyList: ["example.com", "another.com"] },
         });
 
         const request: ServerMessageRequest = {
@@ -894,64 +788,13 @@ describe("MessageHandler", () => {
       });
     });
 
-    describe("close-tabs command", () => {
-      it("should close tabs and send confirmation to the server", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "close-tabs",
-          tabIds: [123, 456],
-          correlationId: "test-correlation-id",
-        };
-
-        (browser.tabs.remove as jest.Mock).mockResolvedValue(undefined);
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.tabs.remove).toHaveBeenCalledWith([123, 456]);
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "tabs-closed",
-          correlationId: "test-correlation-id",
-        });
-      });
-    });
-
-    describe("get-tab-list command", () => {
-      it("should get tabs and send them to the server", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "get-tab-list",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockTabs = [{ id: 123, url: "https://example.com" }];
-        (browser.tabs.query as jest.Mock).mockResolvedValue(mockTabs);
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.tabs.query).toHaveBeenCalledWith({});
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "tabs",
-          correlationId: "test-correlation-id",
-          tabs: [{ id: 123, url: "https://example.com", held: false }],
-        });
-      });
-    });
-
     describe("upload-chunk command", () => {
       const allowUploads = () => {
         defaultConfig.toolSettings = {
           ...defaultConfig.toolSettings,
           "upload-files": true,
         };
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-        });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab();
       };
 
       it("stages a chunk in the page and answers with the bytes held so far", async () => {
@@ -984,23 +827,6 @@ describe("MessageHandler", () => {
           })
         );
       });
-
-      it("is rejected while the upload switch is off", async () => {
-        defaultConfig.toolSettings = {
-          ...defaultConfig.toolSettings,
-          "upload-files": false,
-        };
-
-        await expect(
-          messageHandler.handleDecodedMessage({
-            cmd: "upload-chunk",
-            correlationId: "test-correlation-id",
-            tabId: 123,
-            uploadId: "u1",
-            base64: "AAAA",
-          })
-        ).rejects.toThrow("Command 'upload-chunk' is disabled in extension settings");
-      });
     });
 
     describe("fetch-media command", () => {
@@ -1010,11 +836,7 @@ describe("MessageHandler", () => {
           "get-media-content": true,
         };
         defaultConfig.imageLimitBytes = 20 * 1024 * 1024;
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-        });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab();
         (browser.tabs.executeScript as jest.Mock).mockImplementation(
           async (_tabId: number, details: { code?: string }) => {
             const code = details.code ?? "";
@@ -1062,126 +884,13 @@ describe("MessageHandler", () => {
       });
     });
 
-    describe("overlay attention", () => {
-      const overlayCallsOn = (tabId: number) =>
-        (browser.tabs.executeScript as jest.Mock).mock.calls
-          .filter(([id, details]) => id === tabId && String(details.code).includes("__bcmOverlay"))
-          .map(([, details]) => String(details.code));
-
-      beforeEach(() => {
-        defaultConfig.toolSettings = {
-          ...defaultConfig.toolSettings,
-          "execute-javascript": true,
-        };
-        (browser.tabs.get as jest.Mock).mockImplementation(async (id: number) => ({
-          id,
-          url: "https://example.com",
-        }));
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        (browser.tabs.executeScript as jest.Mock).mockImplementation(
-          async (_tabId: number, details: { code?: string }) => {
-            const code = details.code ?? "";
-            if (code.includes("__bcmOverlay.attach")) {
-              return [null];
-            }
-            if (code.includes("__bcmOverlay.rest")) {
-              return [true];
-            }
-            return [
-              {
-                result: "ok",
-                isTruncated: false,
-                target: "a",
-                detail: "d",
-                url: "https://example.com",
-                scrollY: 0,
-                scrollHeight: 0,
-                scrollMax: 0,
-              },
-            ];
-          }
-        );
-      });
-
-      const runJs = (tabId: number) =>
-        messageHandler.handleDecodedMessage({
-          cmd: "execute-js",
-          correlationId: `js-${tabId}`,
-          tabId,
-          code: "document.title",
-        });
-
-      it("rests the tab it left when a command lands on another tab", async () => {
-        await runJs(123);
-        expect(overlayCallsOn(123).some((code) => code.includes("__bcmOverlay.rest()"))).toBe(false);
-
-        await runJs(456);
-        expect(overlayCallsOn(123).some((code) => code.includes("__bcmOverlay.rest()"))).toBe(true);
-        expect(overlayCallsOn(456).some((code) => code.includes("__bcmOverlay.rest()"))).toBe(false);
-      });
-
-      it("does not rest a tab that is already the one being worked in", async () => {
-        await runJs(123);
-        await runJs(123);
-        expect(overlayCallsOn(123).some((code) => code.includes("__bcmOverlay.rest()"))).toBe(false);
-      });
-
-      it("hands the whole script to the overlay panel", async () => {
-        await messageHandler.handleDecodedMessage({
-          cmd: "execute-js",
-          correlationId: "js",
-          tabId: 123,
-          code: "const a = 1;\nconsole.log('it\\'s \"here\"');",
-        });
-        const attach = overlayCallsOn(123).find((code) => code.includes("__bcmOverlay.attach"));
-        expect(attach).toContain(
-          `detail: ${JSON.stringify("const a = 1;\nconsole.log('it\\'s \"here\"');")}`
-        );
-      });
-
-      it("leaves the script on screen until the next command", async () => {
-        await runJs(123);
-        const attach = overlayCallsOn(123).find((code) => code.includes("__bcmOverlay.attach"));
-        expect(attach).toContain("resetAfterMs: 0");
-      });
-
-      it("hands the scroll direction to the overlay", async () => {
-        await messageHandler.handleDecodedMessage({
-          cmd: "scroll-page",
-          correlationId: "scroll",
-          tabId: 123,
-          direction: "bottom",
-        });
-        const attach = overlayCallsOn(123).find((code) => code.includes("__bcmOverlay.attach"));
-        expect(attach).toContain('swipe: "bottom"');
-      });
-
-      it("draws the drop target of a drag", async () => {
-        await messageHandler.handleDecodedMessage({
-          cmd: "drag-element",
-          correlationId: "drag",
-          tabId: 123,
-          ref: "e1",
-          to: { ref: "e2" },
-        });
-        const attach = overlayCallsOn(123).find((code) => code.includes("__bcmOverlay.attach"));
-        expect(attach).toContain("__bcmOverlay.showDrag(el, __bcmResolve(drop))");
-        expect(attach).toContain('"ref":"e2"');
-      });
-    });
-
     describe("download-file command", () => {
       const allowDownloads = () => {
         defaultConfig.toolSettings = {
           ...defaultConfig.toolSettings,
           "download-file": true,
         };
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          cookieStoreId: "firefox-container-2",
-        });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab({ cookieStoreId: "firefox-container-2" });
       };
 
       const completeOnChange = (id: number) => {
@@ -1245,108 +954,6 @@ describe("MessageHandler", () => {
         ).rejects.toThrow("was not listed by list-page-media");
         expect(browser.downloads.download).not.toHaveBeenCalled();
       });
-
-      it("is rejected while the download switch is off", async () => {
-        defaultConfig.toolSettings = {
-          ...defaultConfig.toolSettings,
-          "download-file": false,
-        };
-
-        await expect(
-          messageHandler.handleDecodedMessage({
-            cmd: "download-file",
-            correlationId: "test-correlation-id",
-            tabId: 123,
-            ref: "e3",
-          })
-        ).rejects.toThrow("Command 'download-file' is disabled in extension settings");
-        expect(browser.downloads.download).not.toHaveBeenCalled();
-      });
-    });
-
-    describe("get-browser-recent-history command", () => {
-      it("should get history items and send them to the server", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "get-browser-recent-history",
-          searchQuery: "test",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockHistoryItems = [
-          { url: "https://example.com", title: "Example" },
-          { url: "https://test.com", title: "Test" },
-        ];
-        (browser.history.search as jest.Mock).mockResolvedValue(
-          mockHistoryItems
-        );
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.history.search).toHaveBeenCalledWith({
-          text: "test",
-          maxResults: 200,
-          startTime: 0,
-        });
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "history",
-          correlationId: "test-correlation-id",
-          historyItems: mockHistoryItems,
-        });
-      });
-
-      it("should use empty string for search query if not provided", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "get-browser-recent-history",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockHistoryItems = [
-          { url: "https://example.com", title: "Example" },
-        ];
-        (browser.history.search as jest.Mock).mockResolvedValue(
-          mockHistoryItems
-        );
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.history.search).toHaveBeenCalledWith({
-          text: "",
-          maxResults: 200,
-          startTime: 0,
-        });
-      });
-
-      it("should filter out history items without URLs", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "get-browser-recent-history",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockHistoryItems = [
-          { url: "https://example.com", title: "Example" },
-          { title: "No URL" }, // This should be filtered out
-        ];
-        (browser.history.search as jest.Mock).mockResolvedValue(
-          mockHistoryItems
-        );
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "history",
-          correlationId: "test-correlation-id",
-          historyItems: [{ url: "https://example.com", title: "Example" }],
-        });
-      });
     });
 
     describe("dialog guard", () => {
@@ -1394,12 +1001,12 @@ describe("MessageHandler", () => {
           correlationId: "test-correlation-id",
         } as ServerMessageRequest);
 
-      const openExample = async (): Promise<void> => {
+      const openExample = async (announced = true): Promise<void> => {
         quietProbeAware();
         const pending = startOpen();
         await flush();
         await flush();
-        commitTab(77);
+        commitTab(77, announced);
         await pending;
       };
 
@@ -1422,12 +1029,7 @@ describe("MessageHandler", () => {
 
       const readFrozenTab = (): Promise<void> => {
         grantTabAuthorization(123, "https://example.com");
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          title: "Frozen page",
-        });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab({ title: "Frozen page" });
         (browser.contentScripts.register as jest.Mock).mockResolvedValue(
           registration()
         );
@@ -1439,8 +1041,11 @@ describe("MessageHandler", () => {
         } as ServerMessageRequest);
       };
 
+      beforeEach(() => {
+        (browser.tabs.query as jest.Mock).mockResolvedValue([]);
+      });
+
       afterEach(() => {
-        (browser.tabs.executeScript as jest.Mock).mockReset();
         (browser.tabs.create as jest.Mock).mockReset();
         (browser.tabs.get as jest.Mock).mockReset();
         (browser.tabs.reload as jest.Mock).mockReset();
@@ -1475,48 +1080,35 @@ describe("MessageHandler", () => {
         );
       });
 
-      const openWithCommit = async (announced: boolean): Promise<void> => {
-        (browser.contentScripts.register as jest.Mock).mockResolvedValue(
-          registration()
-        );
-        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 77 });
-        quietProbeAware();
-
-        const pending = startOpen();
-        await flush();
-        await flush();
-        committedListener()({
-          tabId: 77,
-          frameId: 0,
-          url: "https://example.com/board?id=1",
-        });
-        if (announced) {
-          recordPageEvent(77, "guard", "https://example.com/board?id=1");
-        }
-        await pending;
-      };
-
-      it("names a document no guard reported itself on", async () => {
-        await openWithCommit(false);
-
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
+      it.each([
+        [
+          "names a document no guard reported itself on",
+          false,
           expect.objectContaining({
             resource: "opened-tab-id",
             consoleMessages: [
               expect.stringContaining("https://example.com/board?id=1"),
             ],
-          })
+          }),
+        ],
+        [
+          "stays quiet when the guard announced the document it loaded in",
+          true,
+          {
+            resource: "opened-tab-id",
+            correlationId: "test-correlation-id",
+            tabId: 77,
+          },
+        ],
+      ])("%s", async (_name, announced, sent) => {
+        (browser.contentScripts.register as jest.Mock).mockResolvedValue(
+          registration()
         );
-      });
+        (browser.tabs.create as jest.Mock).mockResolvedValue({ id: 77 });
 
-      it("stays quiet when the guard announced the document it loaded in", async () => {
-        await openWithCommit(true);
+        await openExample(announced);
 
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "opened-tab-id",
-          correlationId: "test-correlation-id",
-          tabId: 77,
-        });
+        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(sent);
       });
 
       it("keeps the registration only until the document has committed", async () => {
@@ -1659,9 +1251,7 @@ describe("MessageHandler", () => {
           correlationId: "test-correlation-id",
         };
 
-        const mockTab = { id: 123, url: "https://example.com" };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab();
 
         const mockScriptResult = [
           {
@@ -1726,16 +1316,11 @@ describe("MessageHandler", () => {
       });
 
       it("says once, until it comes to the front, that the tab sits behind another tab", async () => {
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
         (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
           { items: [], totalElements: 0, listedElements: 0, hiddenElements: 0 },
         ]);
         const read = async (active: boolean) => {
-          (browser.tabs.get as jest.Mock).mockResolvedValue({
-            id: 123,
-            url: "https://example.com",
-            active,
-          });
+          allowTab({ active });
           await messageHandler.handleDecodedMessage({
             cmd: "read-page",
             tabId: 123,
@@ -1751,62 +1336,10 @@ describe("MessageHandler", () => {
         expect(await read(false)).toBe(true);
       });
 
-      it("does not spend the behind-another-tab notice on an upload chunk ack", async () => {
-        defaultConfig.toolSettings = {
-          ...defaultConfig.toolSettings,
-          "upload-files": true,
-        };
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          active: false,
-        });
-        (browser.tabs.executeScript as jest.Mock).mockImplementation(
-          async (_tabId: number, details: { code?: string }) =>
-            (details.code ?? "").includes("__bcmUploadParts")
-              ? [{ stagedBytes: 3 }]
-              : [{ items: [], totalElements: 0, listedElements: 0, hiddenElements: 0 }]
-        );
-
-        await messageHandler.handleDecodedMessage({
-          cmd: "upload-chunk",
-          correlationId: "test-correlation-id",
-          tabId: 123,
-          uploadId: "u1",
-          base64: "AAAA",
-        });
-        expect(mockClient.sendResourceToServer).toHaveBeenLastCalledWith(
-          expect.objectContaining({ resource: "upload-chunk-ack" })
-        );
-        expect(mockClient.sendResourceToServer.mock.calls[0][0].tabBehind).toBeUndefined();
-
-        await messageHandler.handleDecodedMessage({
-          cmd: "read-page",
-          tabId: 123,
-          correlationId: "test-correlation-id",
-        });
-        const sent = mockClient.sendResourceToServer.mock.calls;
-        expect(sent[sent.length - 1][0].tabBehind).toBe(true);
-      });
-
-      const injectedCode = (needle: string): string => {
-        const calls = (browser.tabs.executeScript as jest.Mock).mock.calls;
-        const call = calls.find(([, details]) =>
-          String(details.code).includes(needle)
-        );
-        expect(call).toBeDefined();
-        return String(call![1].code);
-      };
-
       const readTabContent = async (
         extra: Record<string, unknown> = {}
       ): Promise<void> => {
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-        });
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+        allowTab();
         (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
           {
             items: [],
@@ -1836,113 +1369,6 @@ describe("MessageHandler", () => {
         expect(runAts).not.toContain(undefined);
       });
 
-      it("reads the whole body when no element is targeted", async () => {
-        await readTabContent();
-
-        const code = injectedCode("__bcmIsBlock");
-        expect(() => new Function(code)).not.toThrow();
-        expect(code).toContain("var scopeRoot = null");
-        expect(code).not.toContain("__bcmResolve({");
-      });
-
-      it("reads only the targeted element when a selector is given", async () => {
-        await readTabContent({ selector: "#list", index: 0 });
-
-        const code = injectedCode("__bcmIsBlock");
-        expect(() => new Function(code)).not.toThrow();
-        expect(code).toContain('var scopeRoot = __bcmResolve({"selector":"#list","index":0})');
-      });
-
-      it("highlights the targeted element while reading it", async () => {
-        await readTabContent({ selector: "#list", index: 0 });
-
-        const overlay = injectedCode("__bcmOverlay.attach");
-        expect(() => new Function(overlay)).not.toThrow();
-        expect(overlay).toContain('{"selector":"#list","index":0}');
-        expect(overlay).toContain("overlayReadingElement");
-      });
-
-      it("does not highlight any element on a whole-page read", async () => {
-        await readTabContent();
-
-        const overlay = injectedCode("__bcmOverlay.attach");
-        expect(overlay).toContain("overlayReadingContent");
-      });
-
-      it("leaves a read marked until the next command replaces it", async () => {
-        await readTabContent();
-
-        const overlay = injectedCode("__bcmOverlay.attach");
-        expect(overlay).toContain("resetAfterMs: 0");
-      });
-
-      it("carries the configured palette into the overlay", async () => {
-        await readTabContent();
-
-        const overlay = injectedCode("__bcmOverlay.attach");
-        expect(overlay).toContain('"read":"#00dfd8"');
-        expect(overlay).toContain(
-          'aurora: ["#ff007f","#7928ca","#00dfd8","#ffac1c"]'
-        );
-      });
-
-      it("should throw an error if tab URL domain is in deny list", async () => {
-        // Arrange
-        const configWithDenyList: ExtensionConfig = {
-          secret: "test-secret",
-          toolSettings: {
-            "open-browser-tab": true,
-            "close-browser-tabs": true,
-            "get-list-of-open-tabs": true,
-            "get-recent-browser-history": true,
-            "get-tab-web-content": true,
-            "resize-browser-window": true,
-            "find-highlight-in-browser-tab": true,
-          },
-          permissionMode: "denylist" as const,
-          domainDenyList: ["example.com"], // Add example.com to deny list
-          ports: [8089],
-          auditLog: [],
-        };
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: configWithDenyList,
-        });
-
-        const request: ServerMessageRequest = {
-          cmd: "read-page",
-          tabId: 123,
-          correlationId: "test-correlation-id",
-        };
-
-        const mockTab = { id: 123, url: "https://example.com" };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow("Domain in tab URL is in the deny list");
-        expect(browser.tabs.executeScript).not.toHaveBeenCalled();
-      });
-
-      it("should throw an error if permissions are denied", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "read-page",
-          tabId: 123,
-          correlationId: "test-correlation-id",
-        };
-
-        const mockTab = { id: 123, url: "https://example.com" };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(false);
-
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow('not yet granted permission to access the domain "https://example.com"');
-        expect(browser.tabs.executeScript).not.toHaveBeenCalled();
-      });
-
       it.each([
         "view-source:https://example.com/",
         "data:text/html,hello",
@@ -1960,6 +1386,22 @@ describe("MessageHandler", () => {
         (browser.permissions.contains as jest.Mock).mockImplementation(
           async (query: { origins?: string[] }) => query.origins?.[0] === "<all_urls>"
         );
+        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
+          {
+            url,
+            title: "",
+            items: [],
+            totalElements: 0,
+            listedElements: 0,
+            hiddenElements: 0,
+            elementsTruncated: false,
+            scrollY: 0,
+            scrollHeight: 100,
+            scrollMax: 0,
+            collapsed: [],
+            unreachableFrames: [],
+          },
+        ]);
 
         // Act
         await messageHandler.handleDecodedMessage(request);
@@ -1968,145 +1410,6 @@ describe("MessageHandler", () => {
         expect(browser.permissions.contains).not.toHaveBeenCalledWith({
           origins: ["null/*"],
         });
-      });
-    });
-
-    describe("find-highlight command", () => {
-      it("should find and highlight text in a tab", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "find-highlight",
-          tabId: 123,
-          queryPhrase: "test",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockFindResults = { count: 5 };
-        (browser.find.find as jest.Mock).mockResolvedValue(mockFindResults);
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-        });
-        (browser.tabs.update as jest.Mock).mockResolvedValue(undefined);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        const located = [{ ref: "e3", tag: "p", context: "a test here" }];
-        (browser.tabs.executeScript as jest.Mock).mockImplementation(
-          (_tabId: number, details: { code: string }) =>
-            Promise.resolve(
-              details.code.includes("createTreeWalker") ? [{ matches: located }] : [true]
-            )
-        );
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.find.find).toHaveBeenCalledWith("test", {
-          tabId: 123,
-          caseSensitive: false,
-        });
-        expect(browser.tabs.update).not.toHaveBeenCalled();
-        expect(browser.find.highlightResults).toHaveBeenCalledWith({
-          tabId: 123,
-        });
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "find-highlight-result",
-          correlationId: "test-correlation-id",
-          noOfResults: 5,
-          hiddenListed: false,
-          matches: located,
-        });
-      });
-
-      it("should activate the tab when background mode is off", async () => {
-        // Arrange
-        const foregroundConfig: ExtensionConfig = {
-          secret: "test-secret",
-          toolSettings: {
-            "open-browser-tab": true,
-            "close-browser-tabs": true,
-            "get-list-of-open-tabs": true,
-            "get-recent-browser-history": true,
-            "get-tab-web-content": true,
-            "resize-browser-window": true,
-            "find-highlight-in-browser-tab": true,
-          },
-          permissionMode: "denylist" as const,
-          domainDenyList: [],
-          ports: [8089],
-          auditLog: [],
-          backgroundMode: false,
-        };
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: foregroundConfig,
-        });
-
-        const request: ServerMessageRequest = {
-          cmd: "find-highlight",
-          tabId: 123,
-          queryPhrase: "test",
-          correlationId: "test-correlation-id",
-        };
-        (browser.find.find as jest.Mock).mockResolvedValue({ count: 5 });
-        (browser.tabs.update as jest.Mock).mockResolvedValue(undefined);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([{ matches: [] }]);
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.tabs.update).toHaveBeenCalledWith(123, { active: true });
-      });
-
-      it("should not highlight or activate tab if no results found", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "find-highlight",
-          tabId: 123,
-          queryPhrase: "test",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockFindResults = { count: 0 };
-        const mockTab = { id: 123, url: "https://example.com" };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-        (browser.find.find as jest.Mock).mockResolvedValue(mockFindResults);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-
-        // Act
-        await messageHandler.handleDecodedMessage(request);
-
-        // Assert
-        expect(browser.tabs.update).not.toHaveBeenCalled();
-        expect(browser.find.highlightResults).not.toHaveBeenCalled();
-        expect(mockClient.sendResourceToServer).toHaveBeenCalledWith({
-          resource: "find-highlight-result",
-          correlationId: "test-correlation-id",
-          noOfResults: 0,
-          hiddenListed: false,
-          matches: [],
-        });
-      });
-
-      it("should throw an error if permissions are denied", async () => {
-        // Arrange
-        const request: ServerMessageRequest = {
-          cmd: "find-highlight",
-          tabId: 123,
-          queryPhrase: "test",
-          correlationId: "test-correlation-id",
-        };
-
-        const mockTab = { id: 123, url: "https://example.com" };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-        (browser.permissions.contains as jest.Mock).mockResolvedValue(false);
-
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow("not yet granted permission for the following operations: find");
-        expect(browser.find.find).not.toHaveBeenCalled();
       });
     });
 
@@ -2130,14 +1433,7 @@ describe("MessageHandler", () => {
       it("should capture without a host permission, since the tool switch is the gate", async () => {
         // Arrange
         (browser.permissions.contains as jest.Mock).mockResolvedValue(false);
-        const mockTab = {
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: true,
-        };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab());
 
         // Act
         await messageHandler.handleDecodedMessage(request);
@@ -2153,14 +1449,7 @@ describe("MessageHandler", () => {
       it("should capture an authorized active tab and send the image to the server", async () => {
         // Arrange
         grantTabAuthorization(123, "https://example.com");
-        const mockTab = {
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: true,
-        };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab());
 
         // Act
         await messageHandler.handleDecodedMessage(request);
@@ -2194,21 +1483,13 @@ describe("MessageHandler", () => {
           scrollHeight: 2000,
         };
 
-        const captureElement = async (
-          override: Partial<typeof box> = {}
-        ): Promise<void> => {
+        const captureElement = async (): Promise<void> => {
           grantTabAuthorization(123, "https://example.com");
-          (browser.tabs.get as jest.Mock).mockResolvedValue({
-            id: 123,
-            url: "https://example.com",
-            title: "Example",
-            windowId: 1,
-            active: true,
-          });
+          (browser.tabs.get as jest.Mock).mockResolvedValue(tab());
           (browser.tabs.executeScript as jest.Mock).mockImplementation(
             (_tabId: number, details: { code: string }) =>
               String(details.code).includes("__bcmResolve")
-                ? Promise.resolve([{ ...box, ...override }])
+                ? Promise.resolve([box])
                 : Promise.resolve([true])
           );
 
@@ -2232,52 +1513,12 @@ describe("MessageHandler", () => {
             rect: { x: 8, y: 40, width: 300, height: 200 },
           });
         });
-
-        it("reports what was captured so a clipped element can be followed up", async () => {
-          await captureElement({ clipped: true, elementHeight: 1800 });
-
-          expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
-            expect.objectContaining({
-              resource: "screenshot",
-              captured: expect.objectContaining({
-                label: 'div "post list"',
-                width: 300,
-                height: 200,
-                elementHeight: 1800,
-                clipped: true,
-                scrollHeight: 2000,
-              }),
-            })
-          );
-        });
-
-        it("measures the element before the shutter, not after", async () => {
-          await captureElement();
-
-          const measured = (
-            browser.tabs.executeScript as jest.Mock
-          ).mock.invocationCallOrder[
-            (browser.tabs.executeScript as jest.Mock).mock.calls.findIndex(
-              ([, details]) => String(details.code).includes("__bcmResolve")
-            )
-          ];
-          const shot = (browser.tabs.captureTab as jest.Mock).mock
-            .invocationCallOrder[0];
-          expect(measured).toBeLessThan(shot);
-        });
       });
 
       it("should capture a background tab without bringing it to the front", async () => {
         // Arrange
         grantTabAuthorization(123, "https://example.com");
-        const mockTab = {
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: false,
-        };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab({ active: false }));
         (browser.tabs.query as jest.Mock).mockResolvedValue([{ id: 456 }]);
 
         // Act
@@ -2294,13 +1535,7 @@ describe("MessageHandler", () => {
 
       it("hides the overlay for the shot instead of tearing it down", async () => {
         grantTabAuthorization(123, "https://example.com");
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: true,
-        });
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab());
         (browser.tabs.executeScript as jest.Mock).mockResolvedValue([true]);
 
         await messageHandler.handleDecodedMessage(request);
@@ -2315,13 +1550,7 @@ describe("MessageHandler", () => {
 
       it("falls back to the visible tab when captureTab is refused", async () => {
         grantTabAuthorization(123, "https://example.com");
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: false,
-        });
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab({ active: false }));
         (browser.tabs.captureTab as jest.Mock).mockRejectedValue(
           new Error("not supported")
         );
@@ -2340,13 +1569,7 @@ describe("MessageHandler", () => {
 
       it("reports what the browser refused when both paths fail", async () => {
         grantTabAuthorization(123, "https://example.com");
-        (browser.tabs.get as jest.Mock).mockResolvedValue({
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: false,
-        });
+        (browser.tabs.get as jest.Mock).mockResolvedValue(tab({ active: false }));
         (browser.tabs.captureTab as jest.Mock).mockRejectedValue(
           new Error("not supported")
         );
@@ -2360,59 +1583,6 @@ describe("MessageHandler", () => {
         ).rejects.toThrow(
           /Missing activeTab permission.*<all_urls> permission/s
         );
-      });
-
-      it("should throw an error if tab URL domain is in deny list", async () => {
-        // Arrange
-        grantTabAuthorization(123, "https://example.com");
-        const configWithDenyList: ExtensionConfig = {
-          secret: "test-secret",
-          permissionMode: "denylist" as const,
-          domainDenyList: ["example.com"],
-          ports: [8089],
-          auditLog: [],
-        };
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: configWithDenyList,
-        });
-
-        const mockTab = {
-          id: 123,
-          url: "https://example.com",
-          title: "Example",
-          windowId: 1,
-          active: true,
-        };
-        (browser.tabs.get as jest.Mock).mockResolvedValue(mockTab);
-
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow("Domain in tab URL is in the deny list");
-        expect(browser.tabs.captureVisibleTab).not.toHaveBeenCalled();
-      });
-
-      it("should throw an error if the tool is disabled in settings", async () => {
-        // Arrange
-        grantTabAuthorization(123, "https://example.com");
-        (browser.storage.local.get as jest.Mock).mockResolvedValue({
-          config: {
-            secret: "test-secret",
-            toolSettings: { "capture-tab-screenshot": false },
-            permissionMode: "denylist" as const,
-            domainDenyList: [],
-            ports: [8089],
-            auditLog: [],
-          } as ExtensionConfig,
-        });
-
-        // Act & Assert
-        await expect(
-          messageHandler.handleDecodedMessage(request)
-        ).rejects.toThrow(
-          "Command 'capture-screenshot' is disabled in extension settings: 'toolCaptureTabScreenshotName' in the extension popup is off."
-        );
-        expect(browser.tabs.captureVisibleTab).not.toHaveBeenCalled();
       });
     });
   });

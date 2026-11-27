@@ -92,6 +92,13 @@ describe("dialog guard", () => {
     return guard;
   };
 
+  const reinstall = (previous: Installed, answered: boolean): Installed => {
+    previous.teardown();
+    delete (window as unknown as { __bcmDialogGuard?: boolean })
+      .__bcmDialogGuard;
+    return start(answered);
+  };
+
   it("answers a confirm and reports what it said", async () => {
     const guard = start(true);
 
@@ -116,6 +123,7 @@ describe("dialog guard", () => {
     const first = start(false);
     first.page.alert("gone in a redirect");
     await settle();
+    const original = first.sent[first.sent.length - 1].id;
 
     window.dispatchEvent(new Event("pagehide"));
 
@@ -126,34 +134,16 @@ describe("dialog guard", () => {
       "alert: gone in a redirect"
     );
 
-    first.teardown();
-    delete (window as unknown as { __bcmDialogGuard?: boolean })
-      .__bcmDialogGuard;
-    const second = start(true);
+    const second = reinstall(first, true);
     await settle();
 
     expect(second.sent.map((event) => event.text)).toContain(
       "alert: gone in a redirect"
     );
+    expect(
+      second.sent.find((event) => event.text === "alert: gone in a redirect")?.id
+    ).toBe(original);
     expect(window.sessionStorage.getItem(RELAY_KEY)).toBeNull();
-  });
-
-  it("carries the same id across the handover so the background can drop the repeat", async () => {
-    const first = start(false);
-    first.page.alert("said once");
-    await settle();
-    const original = first.sent[first.sent.length - 1].id;
-
-    window.dispatchEvent(new Event("pagehide"));
-    first.teardown();
-    delete (window as unknown as { __bcmDialogGuard?: boolean })
-      .__bcmDialogGuard;
-
-    const second = start(true);
-    await settle();
-    const again = second.sent.find((event) => event.text === "alert: said once");
-
-    expect(again?.id).toBe(original);
   });
 
   it("hands over nothing the background already answered", async () => {

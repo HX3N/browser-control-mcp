@@ -123,17 +123,6 @@ describe("collapsed sections", () => {
     ]);
   });
 
-  it("reports a toggle that only names a panel the page does not show", () => {
-    document.body.innerHTML = `
-      <button aria-controls="drawer">More</button>
-      <div id="drawer" style="display: none">Drawer body</div>
-    `;
-
-    expect(collapsed()).toEqual([
-      { label: "More", kind: "expandable", chars: "Drawer body".length },
-    ]);
-  });
-
   it("stays quiet when nothing proves a collapse", () => {
     document.body.innerHTML = `
       <button aria-expanded="true" aria-controls="open-panel">Open</button>

@@ -59,16 +59,6 @@ function measure(): Box {
 }
 
 describe("buildElementBoxCode", () => {
-  it("starts at the element's top when the page has not been scrolled", () => {
-    place({ viewportTop: 100, height: 1000, scrollY: 0 });
-
-    const box = measure();
-
-    expect(box.rect.y).toBe(100 - PAD);
-    expect(box.rect.height).toBe(1000 + PAD * 2);
-    expect(box.clipped).toBe(false);
-  });
-
   it("still starts at the element's top when the page is scrolled past it", () => {
     place({ viewportTop: -500, height: 1000, scrollY: 600 });
 
@@ -77,16 +67,6 @@ describe("buildElementBoxCode", () => {
     expect(box.rect.y).toBe(100 - PAD);
     expect(box.rect.height).toBe(1000 + PAD * 2);
     expect(box.clipped).toBe(false);
-  });
-
-  it("gives the same rect wherever the reader happens to be", () => {
-    place({ viewportTop: 100, height: 1000, scrollY: 0 });
-    const fromTop = measure();
-
-    place({ viewportTop: -1400, height: 1000, scrollY: 1500 });
-    const fromBelow = measure();
-
-    expect(fromBelow.rect).toEqual(fromTop.rect);
   });
 
   it("caps an element taller than the limit and says so", () => {

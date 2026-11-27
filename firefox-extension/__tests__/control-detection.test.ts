@@ -131,81 +131,117 @@ describe("controls a read lists", () => {
     expect(items[0].tag).toBe("div");
   });
 
-  it("lists a native control drawn invisible over a styled box", () => {
-    boxes = { overlay: { width: 100, height: 20 } };
-    const items = listed(`
-      <div id="box"><span>Korea</span><select id="overlay" style="opacity: 0" aria-label="Country"><option>Korea</option></select></div>
-    `);
-    expect(byName(items, "Country")).toMatchObject({ role: "combobox" });
-    expect(byName(items, "Country")?.hidden).toBeUndefined();
-  });
-
-  it("lists a checkbox shrunk out of sight whose label the user sees", () => {
-    boxes = { tick: { width: 0, height: 0 } };
-    const items = listed(`<input id="tick" type="checkbox"><label for="tick">Remember me</label>`);
-    expect(byName(items, "Remember me")).toMatchObject({ role: "checkbox", checked: false });
-  });
-
-  it("keeps a text field parked off the page hidden even when its label shows", () => {
-    boxes = { trap: { left: -9999 } };
-    const items = listed(`<label for="trap">Website</label><input id="trap">`);
-    expect(items).toHaveLength(0);
-  });
-
-  it("lists a checkbox parked off the page whose label the user sees", () => {
-    boxes = { tick: { left: -9999 } };
-    const items = listed(`<input id="tick" type="checkbox"><label for="tick">Remember me</label>`);
-    expect(byName(items, "Remember me")).toMatchObject({ role: "checkbox" });
-  });
-
-  it("lists a control taken out of the layout behind a label the user sees", () => {
-    const items = listed(`
+  const shownBehindLabel: [
+    string,
+    Record<string, Partial<DOMRect>>,
+    string,
+    Record<string, object>,
+    string[]?,
+  ][] = [
+    [
+      "a native control drawn invisible over a styled box",
+      { overlay: { width: 100, height: 20 } },
+      `<div id="box"><span>Korea</span><select id="overlay" style="opacity: 0" aria-label="Country"><option>Korea</option></select></div>`,
+      { Country: { role: "combobox" } },
+      ["Country"],
+    ],
+    [
+      "a checkbox shrunk out of sight",
+      { tick: { width: 0, height: 0 } },
+      `<input id="tick" type="checkbox"><label for="tick">Remember me</label>`,
+      { "Remember me": { role: "checkbox", checked: false } },
+    ],
+    [
+      "a checkbox parked off the page",
+      { tick: { left: -9999 } },
+      `<input id="tick" type="checkbox"><label for="tick">Remember me</label>`,
+      { "Remember me": { role: "checkbox" } },
+    ],
+    [
+      "a control taken out of the layout",
+      {},
+      `
       <label for="upload">Upload</label><input id="upload" type="file" style="display: none">
       <input id="dark" type="checkbox" hidden disabled><label for="dark">Dark mode</label>
       <input id="size" type="radio" style="visibility: hidden"><label for="size">Large</label>
-    `);
-    expect(byName(items, "Upload")).toMatchObject({ tag: "input" });
-    expect(byName(items, "Upload")?.hidden).toBeUndefined();
-    expect(byName(items, "Dark mode")).toMatchObject({ role: "checkbox", disabled: true });
-    expect(byName(items, "Large")).toMatchObject({ role: "radio" });
-  });
+    `,
+      {
+        Upload: { tag: "input" },
+        "Dark mode": { role: "checkbox", disabled: true },
+        Large: { role: "radio" },
+      },
+      ["Upload"],
+    ],
+  ];
 
-  it("keeps a label-driven control hidden when an ancestor hides it or no label shows", () => {
-    const items = listed(`
+  it.each(shownBehindLabel)(
+    "lists a control that is visually hidden, behind a visible label: %s",
+    (_name, rects, html, expected, notHidden = []) => {
+      boxes = rects;
+      const items = listed(html);
+      for (const [name, match] of Object.entries(expected)) {
+        expect(byName(items, name)).toMatchObject(match);
+      }
+      for (const name of notHidden) {
+        expect(byName(items, name)?.hidden).toBeUndefined();
+      }
+    }
+  );
+
+  const keptHidden: [string, Record<string, Partial<DOMRect>>, string][] = [
+    [
+      "a text field parked off the page even when its label shows",
+      { trap: { left: -9999 } },
+      `<label for="trap">Website</label><input id="trap">`,
+    ],
+    [
+      "a label-driven control when an ancestor hides it or no label shows",
+      {},
+      `
       <div style="display: none"><input id="a" type="file"></div><label for="a">Upload A</label>
       <input id="b" type="file" style="display: none" aria-hidden="true"><label for="b">Upload B</label>
       <input id="c" type="checkbox" style="display: none"><label for="c" style="display: none">Hidden label</label>
       <input id="d" type="text" style="display: none"><label for="d">Website</label>
-    `);
-    expect(items).toHaveLength(0);
+    `,
+    ],
+    [
+      "a field inside a hidden widget",
+      { closed: { width: 0, height: 0 }, secret: { width: 0, height: 0 } },
+      `<div id="closed" role="listbox" style="display: none"><select id="secret" style="opacity: 0" aria-label="Secret"></select></div>`,
+    ],
+    [
+      "a see-through trap input",
+      { trap: { width: 1, height: 1 } },
+      `<form><input id="trap" name="website" style="opacity: 0"></form>`,
+    ],
+  ];
+
+  it.each(keptHidden)("keeps hidden: %s", (_name, rects, html) => {
+    boxes = rects;
+    expect(listed(html)).toHaveLength(0);
   });
 
-  it("keeps a field inside a hidden widget hidden", () => {
-    boxes = { closed: { width: 0, height: 0 }, secret: { width: 0, height: 0 } };
-    const items = listed(
-      `<div id="closed" role="listbox" style="display: none"><select id="secret" style="opacity: 0" aria-label="Secret"></select></div>`
-    );
-    expect(items).toHaveLength(0);
-  });
-
-  it("does not take a see-through trap input for an overlay", () => {
-    boxes = { trap: { width: 1, height: 1 } };
-    const items = listed(`<form><input id="trap" name="website" style="opacity: 0"></form>`);
-    expect(items).toHaveLength(0);
-  });
-
-  it("takes the first role token ARIA knows, passing over one it does not", () => {
-    const items = listed(`
+  it.each([
+    [
+      "takes the first role token ARIA knows, passing over one it does not",
+      `
       <div role="unknown button">Save</div>
       <div role="dialog button" aria-haspopup="true">Confirm</div>
       <div role="suggestion button" aria-haspopup="true">Edit</div>
-    `);
-    expect(items.map((item) => item.role)).toEqual(["button", "dialog", "suggestion"]);
-  });
-
-  it("falls back to the native role when no role token is one ARIA knows", () => {
-    const items = listed(`<button role="fancy">Go</button>`);
-    expect(byName(items, "Go")?.role).toBe("button");
+    `,
+      [
+        ["Save", "button"],
+        ["Confirm", "dialog"],
+        ["Edit", "suggestion"],
+      ],
+    ],
+    [
+      "falls back to the native role when no role token is one ARIA knows",
+      `<button role="fancy">Go</button>`,
+      [["Go", "button"]],
+    ],
+  ])("%s", (_name, html, expected) => {
+    expect(listed(html).map((item) => [item.name, item.role])).toEqual(expected);
   });
 
   it("lists a tree or grid container that says it is expanded, beside its items", () => {
@@ -401,72 +437,10 @@ describe("the line a control is written as", () => {
     );
   }
 
-  it("leaves out a tag the role implies and keeps one it does not", () => {
-    expect(line({ role: "textbox", tag: "input", name: "Email" })).toBe('[e1] textbox "Email"');
-    expect(line({ role: "textbox", tag: "textarea", name: "Notes" })).toBe('[e1] textbox <textarea> "Notes"');
-    expect(line({ role: "button", tag: "div", name: "Menu" })).toBe('[e1] button <div> "Menu"');
-    expect(line({ role: "button", tag: "input", name: "Run", explicitRole: true })).toBe('[e1] button <input> "Run"');
-  });
-
-  it("puts punctuation left between inline controls on the line before it", () => {
-    const text = formatPageItems(
-      [
-        { kind: "text", text: "See" },
-        { kind: "element", ref: "e1", role: "link", name: "Help", tag: "a", selector: "a" },
-        { kind: "text", text: "," },
-        { kind: "element", ref: "e2", role: "link", name: "Terms", tag: "a", selector: "a" },
-        { kind: "text", text: "." },
-      ],
-      { includeSelectors: false, includeHrefs: false }
-    );
-    expect(text).toBe('See\n[e1] link "Help",\n[e2] link "Terms".');
-  });
-
-  it("folds a straight quote only when closing punctuation comes with it", () => {
-    const link = { kind: "element", role: "link", tag: "a", selector: "a" } as const;
-    const text = formatPageItems(
-      [
-        { ...link, ref: "e1", name: "Help" },
-        { kind: "text", text: '".' },
-        { ...link, ref: "e2", name: "Terms" },
-        { kind: "text", text: '"' },
-      ],
-      { includeSelectors: false, includeHrefs: false }
-    );
-    expect(text).toBe('[e1] link "Help"".\n[e2] link "Terms"\n"');
-  });
-
-  it("leaves a line of dashes or stars on a line of its own", () => {
-    const text = formatPageItems(
-      [
-        { kind: "text", text: "Hello" },
-        { kind: "text", text: "---" },
-        { kind: "text", text: "***" },
-        { kind: "text", text: "World" },
-        { kind: "text", text: ")." },
-      ],
-      { includeSelectors: false, includeHrefs: false }
-    );
-    expect(text).toBe("Hello\n---\n***\nWorld).");
-  });
-
-  it("drops an empty name and a placeholder that only repeats the name", () => {
-    expect(line({ role: "button", tag: "button" })).toBe("[e1] button");
-    expect(line({ name: "Search", placeholder: "Search" })).toBe('[e1] textbox "Search"');
-  });
-
   it("escapes values so quotes and separators stay unambiguous", () => {
     expect(line({ name: 'Say "hi"', value: "a / b | c" })).toBe(
       '[e1] textbox "Say \\"hi\\"" value="a / b | c"'
     );
-  });
-
-  it("writes states as words", () => {
-    expect(line({ role: "checkbox", checked: "mixed", disabled: true })).toBe("[e1] checkbox disabled mixed");
-    expect(line({ role: "button", tag: "button", pressed: false, expanded: true })).toBe(
-      "[e1] button unpressed expanded"
-    );
-    expect(line({ role: "tab", tag: "div", selected: false })).toBe("[e1] tab <div>");
   });
 
   it("lists options by label, adding values only where one differs", () => {

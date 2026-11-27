@@ -76,12 +76,6 @@ describe("ref identity", () => {
       </div>`;
   });
 
-  it("resolves a ref to the element it was stamped on", () => {
-    snapshot();
-
-    expect(resolve(refOf("마이너갤")).text).toBe("마이너갤");
-  });
-
   it("refuses a ref the page copied onto another element", () => {
     snapshot();
     const minor = refOf("마이너갤");

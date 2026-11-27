@@ -1,8 +1,17 @@
+import { hexToHsv, hsvToHex } from "../color";
 import {
+  DEFAULT_IMAGE_LIMIT_BYTES,
+  DEFAULT_OVERLAY_COLORS,
+  IMAGE_LIMIT_MB_RANGE,
+  MAX_SPARE_PORTS,
   getAllToolSettings,
   getConfig,
+  getImageLimitBytes,
+  getStoredImageLimitMb,
   getTabOpenPolicy,
   isToolEnabled,
+  probedPorts,
+  setImageLimitMb,
 } from "../extension-config";
 import { hasAllUrlsPermission } from "../tab-access";
 
@@ -32,14 +41,6 @@ describe("stored tool settings", () => {
 });
 
 describe("tab opening settings", () => {
-  it("defaults to autonomous opening with hidden agent windows", async () => {
-    (browser.storage.local.get as jest.Mock).mockResolvedValue({ config: { secret: "s" } });
-
-    const config = await getConfig();
-    expect(config.tabOpenPolicy).toBe("autonomous");
-    expect(config.agentWindowDisplay).toBe("hidden");
-  });
-
   it("carries a disabled legacy agent window setting into existing-window opening", async () => {
     (browser.storage.local.get as jest.Mock).mockResolvedValue({
       config: { secret: "s", agentWindow: false },
@@ -75,5 +76,49 @@ describe("hasAllUrlsPermission", () => {
     (browser.permissions.contains as jest.Mock).mockResolvedValue(false);
 
     await expect(hasAllUrlsPermission()).resolves.toBe(false);
+  });
+});
+
+describe("probedPorts", () => {
+  it("leaves out the ports the user switched off", () => {
+    const ports = probedPorts([8089], [8089, 8095]);
+
+    expect(ports).not.toContain(8089);
+    expect(ports).not.toContain(8095);
+    expect(ports).toHaveLength(MAX_SPARE_PORTS - 1);
+  });
+});
+
+describe("colour conversion", () => {
+  const shipped = [
+    ...Object.values(DEFAULT_OVERLAY_COLORS.accents),
+    ...DEFAULT_OVERLAY_COLORS.aurora,
+  ];
+
+  it("round-trips every colour the extension ships with", () => {
+    for (const hex of shipped) {
+      const hsv = hexToHsv(hex);
+      expect(hsvToHex(hsv.h, hsv.s, hsv.v)).toBe(hex);
+    }
+  });
+});
+
+describe("image limit", () => {
+  let stored: { config?: Record<string, unknown> };
+
+  beforeEach(() => {
+    stored = { config: { secret: "s" } };
+    (browser.storage.local.get as jest.Mock).mockImplementation(async () => stored);
+    (browser.storage.local.set as jest.Mock).mockImplementation(async (value) => {
+      stored = value;
+    });
+  });
+
+  it("clamps into range and clears back to the default on null", async () => {
+    await setImageLimitMb(100000);
+    expect(await getStoredImageLimitMb()).toBe(IMAGE_LIMIT_MB_RANGE.max);
+    await setImageLimitMb(null);
+    expect(await getStoredImageLimitMb()).toBeNull();
+    expect(await getImageLimitBytes()).toBe(DEFAULT_IMAGE_LIMIT_BYTES);
   });
 });

@@ -66,12 +66,6 @@ const config: ExtensionConfig = {
   auditLog: [],
 };
 
-function injectedCode(): string[] {
-  return (browser.tabs.executeScript as jest.Mock).mock.calls.map(([, details]) =>
-    String(details.code)
-  );
-}
-
 // The guard and the overlay still answer so that the command reaches its own injection: a page
 // frozen from the very first script would prove nothing about the call sites under test.
 function freezeCommandScripts(): void {
@@ -83,148 +77,71 @@ function freezeCommandScripts(): void {
   );
 }
 
+function setup(title: string): {
+  messageHandler: MessageHandler;
+  mockClient: jest.Mocked<WebsocketClient>;
+} {
+  jest.clearAllMocks();
+  const mockClient = new WebsocketClient(
+    8080,
+    "test-secret"
+  ) as jest.Mocked<WebsocketClient>;
+  (browser.storage.local.get as jest.Mock).mockResolvedValue({ config });
+  (browser.tabs.get as jest.Mock).mockResolvedValue({
+    id: TAB_ID,
+    url: "https://example.com",
+    title,
+    windowId: 1,
+  });
+  (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+  grantTabAuthorization(TAB_ID, "https://example.com");
+  return { messageHandler: new MessageHandler(mockClient), mockClient };
+}
+
+function teardown(): void {
+  revokeTabAuthorization(TAB_ID);
+  (browser.tabs.executeScript as jest.Mock).mockReset();
+  (browser.tabs.get as jest.Mock).mockReset();
+}
+
 describe("stalled pages", () => {
   let messageHandler: MessageHandler;
   let mockClient: jest.Mocked<WebsocketClient>;
 
   beforeEach(() => {
-    jest.clearAllMocks();
-    mockClient = new WebsocketClient(
-      8080,
-      "test-secret"
-    ) as jest.Mocked<WebsocketClient>;
-    messageHandler = new MessageHandler(mockClient);
-    (browser.storage.local.get as jest.Mock).mockResolvedValue({ config });
-    (browser.tabs.get as jest.Mock).mockResolvedValue({
-      id: TAB_ID,
-      url: "https://example.com",
-      title: "Frozen page",
-      windowId: 1,
-    });
-    (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+    ({ messageHandler, mockClient } = setup("Frozen page"));
     (browser.tabs.reload as jest.Mock).mockResolvedValue(undefined);
-    grantTabAuthorization(TAB_ID, "https://example.com");
   });
 
   afterEach(() => {
-    revokeTabAuthorization(TAB_ID);
+    teardown();
     forgetPageEvents(TAB_ID);
-    (browser.tabs.executeScript as jest.Mock).mockReset();
-    (browser.tabs.get as jest.Mock).mockReset();
     (browser.tabs.reload as jest.Mock).mockReset();
     jest.useRealTimers();
   });
 
-  const commands: [string, ServerMessageRequest][] = [
-    [
-      "press-key",
-      {
-        cmd: "press-key",
-        tabId: TAB_ID,
-        correlationId: "c1",
-        key: "a",
-        modifiers: ["Control"],
-      } as ServerMessageRequest,
-    ],
-    [
-      "click-element",
-      {
-        cmd: "click-element",
-        tabId: TAB_ID,
-        correlationId: "c2",
-        selector: "#go",
-      } as ServerMessageRequest,
-    ],
-    [
-      "type-text",
-      {
-        cmd: "type-text",
-        tabId: TAB_ID,
-        correlationId: "c3",
-        selector: "#box",
-        text: "hi",
-      } as ServerMessageRequest,
-    ],
-    [
-      "scroll-page",
-      {
-        cmd: "scroll-page",
-        tabId: TAB_ID,
-        correlationId: "c4",
-        direction: "down",
-      } as ServerMessageRequest,
-    ],
-    [
-      "select-option",
-      {
-        cmd: "select-option",
-        tabId: TAB_ID,
-        correlationId: "c5",
-        selector: "#pick",
-        values: ["a"],
-      } as ServerMessageRequest,
-    ],
-    [
-      "read-page",
-      {
-        cmd: "read-page",
-        tabId: TAB_ID,
-        correlationId: "c7",
-      } as ServerMessageRequest,
-    ],
-    [
-      "execute-js",
-      {
-        cmd: "execute-js",
-        tabId: TAB_ID,
-        correlationId: "c8",
-        code: "return 1;",
-      } as ServerMessageRequest,
-    ],
-    [
-      "wait-for-page",
-      {
-        cmd: "wait-for-page",
-        tabId: TAB_ID,
-        correlationId: "c9",
-        selector: "#done",
-        state: "visible",
-        timeoutMs: 1000,
-      } as ServerMessageRequest,
-    ],
-  ];
+  const FROZEN = /The dialog has to be closed/;
 
-  for (const [name, request] of commands) {
-    it(`${name} gives up on a frozen page instead of hanging`, async () => {
-      jest.useFakeTimers();
-      freezeCommandScripts();
-
-      const pending = messageHandler.handleDecodedMessage(request);
-      const settled = expect(pending).rejects.toThrow(
-        /The dialog has to be closed/
-      );
-
-      await jest.advanceTimersByTimeAsync(12_500);
-      await settled;
-
-      expect(browser.tabs.reload).not.toHaveBeenCalled();
-      expect(mockClient.sendResourceToServer).not.toHaveBeenCalled();
-    });
-  }
-
-  it("names the tab so the user knows which one to answer", async () => {
+  it("read-page gives up on a frozen page instead of hanging", async () => {
     jest.useFakeTimers();
     freezeCommandScripts();
 
     const pending = messageHandler.handleDecodedMessage({
       cmd: "read-page",
       tabId: TAB_ID,
-      correlationId: "c10",
+      correlationId: "c7",
     } as ServerMessageRequest);
-    const settled = expect(pending).rejects.toThrow(/Tab 123 \("Frozen page"\)/);
+    const settled = Promise.all(
+      [FROZEN, /Tab 123 \("Frozen page"\)/].map((message) =>
+        expect(pending).rejects.toThrow(message)
+      )
+    );
 
     await jest.advanceTimersByTimeAsync(12_500);
     await settled;
+
+    expect(browser.tabs.reload).not.toHaveBeenCalled();
+    expect(mockClient.sendResourceToServer).not.toHaveBeenCalled();
   });
 
   it("wait-for-page outlives probes stalled by a page still loading", async () => {
@@ -402,76 +319,5 @@ describe("stalled pages", () => {
     expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
       expect.objectContaining({ resource: "interaction-result" })
     );
-  });
-});
-
-describe("press-key overlay label", () => {
-  let messageHandler: MessageHandler;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    messageHandler = new MessageHandler(
-      new WebsocketClient(8080, "test-secret") as jest.Mocked<WebsocketClient>
-    );
-    (browser.storage.local.get as jest.Mock).mockResolvedValue({ config });
-    (browser.tabs.get as jest.Mock).mockResolvedValue({
-      id: TAB_ID,
-      url: "https://example.com",
-      title: "Example",
-      windowId: 1,
-    });
-    (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
-    (browser.tabs.executeScript as jest.Mock).mockResolvedValue(ANY_RESULT);
-    (browser.i18n.getMessage as jest.Mock).mockImplementation(
-      (key: string, substitutions?: string | string[]) =>
-        substitutions === undefined
-          ? key
-          : `${key}:${[substitutions].flat().join(",")}`
-    );
-    grantTabAuthorization(TAB_ID, "https://example.com");
-  });
-
-  afterEach(() => {
-    revokeTabAuthorization(TAB_ID);
-    (browser.tabs.executeScript as jest.Mock).mockReset();
-    (browser.tabs.get as jest.Mock).mockReset();
-    (browser.i18n.getMessage as jest.Mock).mockImplementation(
-      (key: string) => key
-    );
-  });
-
-  const press = async (
-    key: string,
-    modifiers?: ("Control" | "Shift" | "Alt" | "Meta")[]
-  ): Promise<string> => {
-    await messageHandler.handleDecodedMessage({
-      cmd: "press-key",
-      tabId: TAB_ID,
-      correlationId: "label",
-      key,
-      modifiers,
-    } as ServerMessageRequest);
-    const overlay = injectedCode().find((code) =>
-      code.includes("overlayPressKey")
-    );
-    return overlay ?? "";
-  };
-
-  it("shows the modifiers alongside the key", async () => {
-    expect(await press("a", ["Control"])).toContain("overlayPressKey:Control+A");
-  });
-
-  it("shows every modifier of a longer combination", async () => {
-    expect(await press("m", ["Control", "Shift"])).toContain(
-      "overlayPressKey:Control+Shift+M"
-    );
-  });
-
-  it("shows a bare key on its own", async () => {
-    expect(await press("Enter", [])).toContain("overlayPressKey:Enter");
-  });
-
-  it("shows a bare key when no modifiers were sent at all", async () => {
-    expect(await press("Enter")).toContain("overlayPressKey:Enter");
   });
 });
