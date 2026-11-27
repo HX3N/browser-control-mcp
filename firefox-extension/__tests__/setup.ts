@@ -1,4 +1,6 @@
 // Jest setup file for browser API mocking
+import { clearConfigCache } from "../extension-config";
+import { LIB_INSTALL_CODE } from "../injected-common";
 
 // Mock the browser API completely
 const mockBrowser = {
@@ -55,6 +57,7 @@ const mockBrowser = {
         get: jest.fn(),
         set: jest.fn(),
     },
+    onChanged: { addListener: jest.fn(), removeListener: jest.fn() },
   },
   permissions: {
     contains: jest.fn(),
@@ -77,9 +80,12 @@ Object.defineProperty(global, 'browser', {
 // Export for use in tests
 export { mockBrowser };
 
+new Function(LIB_INSTALL_CODE)();
+
 // jsdom hands every test the same window, and refs now outlive a read, so without this a test
 // inherits the ref numbers of the one before it instead of starting on a fresh document.
 beforeEach(() => {
+  clearConfigCache();
   const page = window as unknown as Record<string, unknown>;
   delete page.__bcmRefs;
   delete page.__bcmRefOf;

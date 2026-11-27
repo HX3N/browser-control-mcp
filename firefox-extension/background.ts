@@ -3,6 +3,7 @@ import { MessageHandler } from "./message-handler";
 import type { PageEventError } from "./message-handler";
 import type { ExtensionConfig } from "./extension-config";
 import {
+  COMMAND_TO_TOOL_ID,
   clearAuditLog,
   generateSecret,
   getAllToolSettings,
@@ -23,6 +24,8 @@ import {
   getUrlScope,
   isFocusEnabled,
   isMarkEnabled,
+  isToolEnabled,
+  isToolEnabledIn,
   isDomainInDenyList,
   isOriginAllowed,
   setAuroraEnabled,
@@ -66,7 +69,7 @@ import {
 } from "./tab-authorization";
 import { hasAllUrlsPermission } from "./tab-access";
 import { isPageEventMessage, recordPageEvent } from "./page-events";
-import { startNetworkLog } from "./network-log";
+import { setNetworkLogEnabled } from "./network-log";
 import type { PageEventMessage } from "./page-events";
 import type {
   ActiveTabStatus,
@@ -76,7 +79,9 @@ import type {
 
 const UNSCRIPTABLE_SCHEME = /^(about|moz-extension|chrome|resource|view-source|data|file):/i;
 
-startNetworkLog();
+const NETWORK_TOOL_ID = COMMAND_TO_TOOL_ID["get-network-requests"];
+
+isToolEnabled(NETWORK_TOOL_ID).then(setNetworkLogEnabled, () => setNetworkLogEnabled(true));
 
 interface ConnectionSlot {
   port: number;
@@ -120,6 +125,7 @@ browser.storage.onChanged.addListener((changes, area) => {
   }
   const before = changes.config.oldValue as ExtensionConfig | undefined;
   const after = changes.config.newValue as ExtensionConfig;
+  setNetworkLogEnabled(isToolEnabledIn(after, NETWORK_TOOL_ID));
   if (after.outlineBoxDepth !== before?.outlineBoxDepth) {
     for (const slot of slots) {
       slot.handler.redrawOutlines().catch((error) => {

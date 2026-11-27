@@ -1,8 +1,4 @@
-import {
-  DEFAULT_OUTLINE_CHAR_THRESHOLD,
-  DEFAULT_OUTLINE_ELEMENT_THRESHOLD,
-  buildSnapshotCode,
-} from "../page-snapshot";
+import { buildSnapshotCode } from "../page-snapshot";
 import {
   buildAttachOverlayCode,
   buildConcealOverlayCode,
@@ -13,6 +9,7 @@ import {
   buildRevealOverlayCode,
   buildScriptResultOverlayCode,
 } from "../highlight-overlay";
+import { LIB_INSTALL_CODE } from "../injected-common";
 import {
   buildDialogGuardCode,
 } from "../dialog-guard";
@@ -40,7 +37,11 @@ import {
   buildQuietProbeCode,
   buildWaitProbeCode,
 } from "../interaction-scripts";
-import { DEFAULT_OVERLAY_COLORS } from "../extension-config";
+import {
+  DEFAULT_OUTLINE_CHAR_THRESHOLD,
+  DEFAULT_OUTLINE_ELEMENT_THRESHOLD,
+  DEFAULT_OVERLAY_COLORS,
+} from "../extension-config";
 
 const target = { ref: "e7", selector: undefined, index: 0 };
 const bySelector = { ref: undefined, selector: "#list", index: 2 };
@@ -405,10 +406,15 @@ describe("injected source contracts", () => {
     });
 
     expect(code).toContain("__bcmOverlay.focus(el");
-    expect(code).toContain("window.scrollTo");
+    expect(code).toContain("__bcmScrollToAnchor(el, true)");
+    expect(LIB_INSTALL_CODE).toContain("window.scrollTo");
   });
 
   it("anchors every scroll a third of the way down, not at the centre", () => {
+    expect(buildClickCode({ cmd: "click-element", tabId: 1, ...target } as never)).toContain(
+      "__bcmDispatchClick("
+    );
+    expect(LIB_INSTALL_CODE).toMatch(/function __bcmDispatchClick\([^)]*\) \{\n\s+__bcmScrollToAnchor\(/);
     const codes = [
       buildAttachOverlayCode({
         status: "Reading",
@@ -424,7 +430,6 @@ describe("injected source contracts", () => {
         aurora: DEFAULT_OVERLAY_COLORS.aurora,
         target,
       }),
-      buildClickCode({ cmd: "click-element", tabId: 1, ...target } as never),
       buildScrollCode({
         cmd: "scroll-page",
         tabId: 1,
@@ -434,11 +439,12 @@ describe("injected source contracts", () => {
     ];
 
     for (const code of codes) {
-      expect(code).toContain("__bcmScrollToAnchor");
-      expect(code).toContain("viewportHeight / 3");
+      expect(code).toContain("__bcmScrollToAnchor(");
       expect(code).not.toContain("viewportHeight / 2");
       expect(code).not.toContain("block: 'center'");
     }
+    expect(LIB_INSTALL_CODE).toContain("viewportHeight / 3");
+    expect(LIB_INSTALL_CODE).not.toContain("viewportHeight / 2");
   });
 
   it("adds the enclosing frames' offsets before mixing a rect with the top window's scroll", () => {
@@ -460,10 +466,11 @@ describe("injected source contracts", () => {
       }),
     ];
 
+    expect(LIB_INSTALL_CODE).toContain("win.frameElement");
+    expect(LIB_INSTALL_CODE).toContain("frame.clientTop");
+    expect(LIB_INSTALL_CODE).toContain("frame.clientLeft");
+
     for (const code of codes) {
-      expect(code).toContain("win.frameElement");
-      expect(code).toContain("frame.clientTop");
-      expect(code).toContain("frame.clientLeft");
       // A rect that reaches the top window's scroll must have come through __bcmRect.
       expect(code).not.toContain("window.scrollY + el.getBoundingClientRect()");
       expect(code).not.toContain("var box = el.getBoundingClientRect()");

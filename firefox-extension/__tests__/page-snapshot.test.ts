@@ -106,6 +106,26 @@ describe("buildSnapshotCode", () => {
     expect(result.totalElements).toBe(5);
   });
 
+  it("builds selectors only when asked for them", () => {
+    const read = (includeSelectors: boolean) =>
+      (new Function(
+        `return ${buildSnapshotCode({ maxElements: 200, includeHidden: false, includeSelectors })}`
+      )() as PageReadResult).items.filter(
+        (item): item is PageElementItem => item.kind === "element"
+      );
+
+    expect(read(false).map((element) => element.selector)).toEqual([
+      undefined, undefined, undefined, undefined, undefined,
+    ]);
+    expect(read(true).map((element) => element.selector)).toEqual([
+      "html > body > nav > a:nth-of-type(1)",
+      "html > body > nav > a:nth-of-type(2)",
+      "html > body > div > a:nth-of-type(1)",
+      "html > body > div > a:nth-of-type(2)",
+      "html > body > div > button",
+    ]);
+  });
+
   it("lists only what is inside the target element", () => {
     const result = runSnapshot({ target: { selector: "#list" } });
 

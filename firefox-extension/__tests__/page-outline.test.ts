@@ -1,9 +1,9 @@
 import {
   buildSnapshotCode,
-  DEFAULT_OUTLINE_ELEMENT_THRESHOLD,
   PageElementItem,
   PageReadResult,
 } from "../page-snapshot";
+import { DEFAULT_OUTLINE_ELEMENT_THRESHOLD } from "../extension-config";
 import { REF_ATTRIBUTE } from "../injected-common";
 import type { ElementTarget } from "@browser-control-mcp/common";
 

@@ -628,6 +628,13 @@ export function overlayRuntime() {
     setResting(true);
   }
 
+  function setMarkSvg(svg) {
+    if (svg && svg !== markSvg) {
+      markSvg = svg;
+      iconCache = {};
+    }
+  }
+
   function attach(options) {
     if (!host || !host.isConnected) { build(); }
     clearRegions();
@@ -640,10 +647,7 @@ export function overlayRuntime() {
     }
 
     scriptLabel = options.scriptLabel || '';
-    if (options.markSvg && options.markSvg !== markSvg) {
-      markSvg = options.markSvg;
-      iconCache = {};
-    }
+    setMarkSvg(options.markSvg);
     // State and resting both feed the icon; holding the refresh keeps one attach to one swap.
     iconHold = true;
     setStatus(options.showBadge ? options.status : '', options.state, options.showBadge ? options.detail : '');
@@ -905,6 +909,7 @@ export function overlayRuntime() {
 
   window.__bcmOverlay = {
     attach: attach,
+    setMarkSvg: setMarkSvg,
     setStatus: setStatus,
     showResult: showResult,
     focus: focus,

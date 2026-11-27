@@ -6,10 +6,6 @@ import { ServerMessageRequest } from "@browser-control-mcp/common/server-message
 import { IMAGE_LIMIT_MB_RANGE, PORT_SCAN_RANGE } from "@browser-control-mcp/common/limits";
 export { IMAGE_LIMIT_MB_RANGE };
 import { t } from "./i18n";
-import {
-  DEFAULT_OUTLINE_CHAR_THRESHOLD,
-  DEFAULT_OUTLINE_ELEMENT_THRESHOLD,
-} from "./page-snapshot";
 
 const DEFAULT_WS_PORT = 8089;
 const AUDIT_LOG_SIZE_LIMIT = 100; // Maximum number of audit log entries to keep
@@ -261,7 +257,7 @@ export function clampImageLimitMb(megabytes: number): number {
 }
 
 export async function getStoredImageLimitMb(): Promise<number | null> {
-  const stored = (await getConfig()).imageLimitBytes;
+  const stored = (await peekConfig()).imageLimitBytes;
   if (typeof stored !== "number" || !Number.isFinite(stored)) {
     return null;
   }
@@ -274,7 +270,7 @@ export async function getImageLimitBytes(): Promise<number> {
 }
 
 export async function setImageLimitMb(megabytes: number | null): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   if (megabytes === null) {
     delete config.imageLimitBytes;
   } else {
@@ -358,7 +354,7 @@ function readTiming(
 }
 
 export async function getOverlayTimings(): Promise<OverlayTimings> {
-  const stored = (await getConfig()).overlayTimings ?? {};
+  const stored = (await peekConfig()).overlayTimings ?? {};
   return {
     statusResetMs: readTiming(stored.statusResetMs, "statusResetMs"),
     holdReleaseMs: readTiming(stored.holdReleaseMs, "holdReleaseMs"),
@@ -370,14 +366,14 @@ export async function getOverlayTimings(): Promise<OverlayTimings> {
 export async function setOverlayTimings(
   patch: Partial<OverlayTimings>
 ): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   const current = await getOverlayTimings();
   config.overlayTimings = { ...current, ...patch };
   await saveConfig(config);
 }
 
 export async function getOverlayColors(): Promise<OverlayColors> {
-  const stored = (await getConfig()).overlayColors ?? {};
+  const stored = (await peekConfig()).overlayColors ?? {};
   const accents = {} as Record<OverlayAccentKey, string>;
   for (const key of OVERLAY_ACCENT_KEYS) {
     accents[key] = readColor(
@@ -395,7 +391,7 @@ export async function setOverlayColors(patch: {
   accents?: Partial<Record<OverlayAccentKey, string>>;
   aurora?: string[];
 }): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   const current = await getOverlayColors();
   config.overlayColors = {
     accents: { ...current.accents, ...patch.accents },
@@ -405,13 +401,13 @@ export async function setOverlayColors(patch: {
 }
 
 export async function resetOverlayColors(): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   delete config.overlayColors;
   await saveConfig(config);
 }
 
 export async function resetOverlayTimings(): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   delete config.overlayTimings;
   await saveConfig(config);
 }
@@ -432,9 +428,47 @@ export function getDefaultToolSettings(): ToolSettings {
  * @returns A Promise that resolves with the extension configuration
  */
 export async function getConfig(): Promise<ExtensionConfig> {
+  return copyConfig(await peekConfig());
+}
+
+// The shared cached object: only getters that read values out of it, never hand it on, use this.
+function peekConfig(): Promise<ExtensionConfig> {
+  if (!changeListenerRegistered && browser.storage?.onChanged) {
+    changeListenerRegistered = true;
+    browser.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.config) {
+        clearConfigCache();
+      }
+    });
+  }
+  if (!cachedConfig) {
+    const pending = readConfig();
+    cachedConfig = pending;
+    pending.catch(() => {
+      if (cachedConfig === pending) {
+        cachedConfig = null;
+      }
+    });
+  }
+  return cachedConfig;
+}
+
+export function clearConfigCache(): void {
+  cachedConfig = null;
+}
+
+let cachedConfig: Promise<ExtensionConfig> | null = null;
+let changeListenerRegistered = false;
+
+// A caller may mutate what getConfig returns, so every caller gets its own copy.
+function copyConfig(config: ExtensionConfig): ExtensionConfig {
+  return JSON.parse(JSON.stringify(config));
+}
+
+async function readConfig(): Promise<ExtensionConfig> {
   const configObj = await browser.storage.local.get("config");
   const config: ExtensionConfig = configObj.config || { secret: "" };
-  
+
   config.toolSettings = { ...getDefaultToolSettings(), ...config.toolSettings };
 
   config.tabOpenPolicy =
@@ -462,6 +496,7 @@ export async function getConfig(): Promise<ExtensionConfig> {
  */
 export async function saveConfig(config: ExtensionConfig): Promise<void> {
   await browser.storage.local.set({ config });
+  cachedConfig = Promise.resolve(copyConfig(config));
 }
 
 /**
@@ -469,7 +504,7 @@ export async function saveConfig(config: ExtensionConfig): Promise<void> {
  * @returns A Promise that resolves with the secret
  */
 export async function getSecret(): Promise<string> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return config.secret;
 }
 
@@ -478,7 +513,7 @@ export async function getSecret(): Promise<string> {
  * @returns A Promise that resolves with the new secret
  */
 export async function generateSecret(): Promise<string> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.secret = crypto.randomUUID();
   await saveConfig(config);
   return config.secret;
@@ -490,8 +525,11 @@ export async function generateSecret(): Promise<string> {
  * @returns A Promise that resolves with true if the tool is enabled, false otherwise
  */
 export async function isToolEnabled(toolId: string): Promise<boolean> {
-  const config = await getConfig();
-  const stored = config.toolSettings?.[toolId];
+  return isToolEnabledIn(await peekConfig(), toolId);
+}
+
+export function isToolEnabledIn(config: ExtensionConfig | undefined, toolId: string): boolean {
+  const stored = config?.toolSettings?.[toolId];
   if (stored === undefined) {
     return !DISABLED_BY_DEFAULT_TOOL_IDS.includes(toolId);
   }
@@ -519,7 +557,7 @@ export async function isCommandAllowed(command: ServerMessageRequest["cmd"]): Pr
  * @returns A Promise that resolves when the setting is saved
  */
 export async function setToolEnabled(toolId: string, enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   
   // Update the setting
   if (!config.toolSettings) {
@@ -541,12 +579,12 @@ export async function getAllToolSettings(): Promise<ToolSettings> {
 }
 
 export async function getPermissionMode(): Promise<PermissionMode> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return normalizePermissionMode(config.permissionMode);
 }
 
 export async function setPermissionMode(mode: PermissionMode): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.permissionMode = mode;
   await saveConfig(config);
 }
@@ -564,45 +602,45 @@ function readOverlayFlag(
 }
 
 export async function isAuroraEnabled(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return readOverlayFlag(config.auroraEnabled, config.highlightEnabled);
 }
 
 export async function setAuroraEnabled(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.auroraEnabled = enabled;
   await saveConfig(config);
 }
 
 export async function isFocusEnabled(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return readOverlayFlag(config.focusEnabled, config.highlightEnabled);
 }
 
 export async function setFocusEnabled(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.focusEnabled = enabled;
   await saveConfig(config);
 }
 
 export async function isMarkEnabled(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return readOverlayFlag(config.markEnabled, config.highlightEnabled);
 }
 
 export async function setMarkEnabled(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.markEnabled = enabled;
   await saveConfig(config);
 }
 
 export async function isBadgeEnabled(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return readOverlayFlag(config.badgeEnabled, config.highlightEnabled);
 }
 
 export async function setBadgeEnabled(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.badgeEnabled = enabled;
   await saveConfig(config);
 }
@@ -616,7 +654,7 @@ export async function setPortEnabled(
   port: number,
   enabled: boolean
 ): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   const disabled = new Set(config.disabledPorts || []);
   if (enabled) {
     disabled.delete(port);
@@ -628,7 +666,7 @@ export async function setPortEnabled(
 }
 
 export async function getContainerChoice(): Promise<ContainerChoice> {
-  const config = await getConfig();
+  const config = await peekConfig();
   if (config.containerPolicy === "fixed" && config.containerFixedId) {
     return { policy: "fixed", cookieStoreId: config.containerFixedId };
   }
@@ -642,7 +680,7 @@ export async function getContainerChoice(): Promise<ContainerChoice> {
 }
 
 export async function setContainerChoice(choice: ContainerChoice): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.containerPolicy = choice.policy;
   if (choice.policy === "fixed") {
     config.containerFixedId = choice.cookieStoreId;
@@ -654,45 +692,45 @@ export async function setContainerChoice(choice: ContainerChoice): Promise<void>
 }
 
 export async function isBackgroundMode(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return config.backgroundMode !== false;
 }
 
 export async function setBackgroundMode(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.backgroundMode = enabled;
   await saveConfig(config);
 }
 
 export async function getTabOpenPolicy(): Promise<TabOpenPolicy> {
-  return (await getConfig()).tabOpenPolicy!;
+  return (await peekConfig()).tabOpenPolicy!;
 }
 
 export async function setTabOpenPolicy(policy: TabOpenPolicy): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.tabOpenPolicy = policy;
   await saveConfig(config);
 }
 
 export async function getAgentWindowDisplay(): Promise<AgentWindowDisplay> {
-  return (await getConfig()).agentWindowDisplay!;
+  return (await peekConfig()).agentWindowDisplay!;
 }
 
 export async function setAgentWindowDisplay(display: AgentWindowDisplay): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.agentWindowDisplay = display;
   await saveConfig(config);
 }
 
 export async function isHiddenElementsIncluded(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return config.includeHiddenElements === true;
 }
 
 export async function setHiddenElementsIncluded(
   include: boolean
 ): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.includeHiddenElements = include;
   await saveConfig(config);
 }
@@ -700,7 +738,7 @@ export async function setHiddenElementsIncluded(
 export const OUTLINE_BOX_DEPTH_RANGE = { min: 0, max: 3 };
 
 export async function getOutlineBoxDepth(): Promise<number> {
-  const config = await getConfig();
+  const config = await peekConfig();
   const depth = config.outlineBoxDepth;
   if (typeof depth !== "number" || !Number.isFinite(depth)) {
     return 1;
@@ -712,11 +750,13 @@ export async function getOutlineBoxDepth(): Promise<number> {
 }
 
 export async function setOutlineBoxDepth(depth: number): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.outlineBoxDepth = depth;
   await saveConfig(config);
 }
 
+export const DEFAULT_OUTLINE_CHAR_THRESHOLD = 6_000;
+export const DEFAULT_OUTLINE_ELEMENT_THRESHOLD = 100;
 export const OUTLINE_CHAR_THRESHOLD_RANGE = { min: 0, max: 50_000 };
 export const OUTLINE_ELEMENT_THRESHOLD_RANGE = { min: 0, max: 2_000 };
 
@@ -732,7 +772,7 @@ function clampThreshold(
 }
 
 export async function getOutlineCharThreshold(): Promise<number> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return clampThreshold(
     config.outlineCharThreshold,
     OUTLINE_CHAR_THRESHOLD_RANGE,
@@ -741,13 +781,13 @@ export async function getOutlineCharThreshold(): Promise<number> {
 }
 
 export async function setOutlineCharThreshold(chars: number): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.outlineCharThreshold = chars;
   await saveConfig(config);
 }
 
 export async function getOutlineElementThreshold(): Promise<number> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return clampThreshold(
     config.outlineElementThreshold,
     OUTLINE_ELEMENT_THRESHOLD_RANGE,
@@ -758,42 +798,42 @@ export async function getOutlineElementThreshold(): Promise<number> {
 export async function setOutlineElementThreshold(
   elements: number
 ): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.outlineElementThreshold = elements;
   await saveConfig(config);
 }
 
 export async function isConsoleCaptureEnabled(): Promise<boolean> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return config.consoleCapture !== false;
 }
 
 export async function setConsoleCapture(enabled: boolean): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.consoleCapture = enabled;
   await saveConfig(config);
 }
 
 export async function getConsoleCaptureLevel(): Promise<ConsoleCaptureLevel> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return normalizeConsoleLevel(config.consoleLevel);
 }
 
 export async function setConsoleCaptureLevel(
   level: ConsoleCaptureLevel
 ): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.consoleLevel = level;
   await saveConfig(config);
 }
 
 export async function getUrlScope(): Promise<UrlScope> {
-  const config = await getConfig();
+  const config = await peekConfig();
   return normalizeUrlScope(config.urlScope);
 }
 
 export async function setUrlScope(scope: UrlScope): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.urlScope = scope;
   await saveConfig(config);
 }
@@ -839,7 +879,7 @@ export async function getAllowedOrigins(): Promise<string[]> {
 
 
 export async function setAllowedOrigins(origins: string[]): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.allowedOrigins = origins;
   await saveConfig(config);
 }
@@ -874,7 +914,7 @@ export async function getDomainDenyList(): Promise<string[]> {
  * @returns A Promise that resolves when the setting is saved
  */
 export async function setDomainDenyList(domains: string[]): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.domainDenyList = domains;
   await saveConfig(config);
 }
@@ -920,7 +960,7 @@ export async function getPorts(): Promise<number[]> {
  * @returns A Promise that resolves when the setting is saved
  */
 export async function setPorts(ports: number[]): Promise<void> {
-  const config = await getConfig();
+  const config = await readConfig();
   config.ports = ports;
   await saveConfig(config);
 }
@@ -973,7 +1013,7 @@ export async function getAuditLog(): Promise<AuditLogEntry[]> {
 export function clearAuditLog(): Promise<void> {
   const clear = auditLogWrites.then(async () => {
     await browser.storage.local.set({ [AUDIT_LOG_KEY]: [] });
-    const config = await getConfig();
+    const config = await readConfig();
     if (config.auditLog) {
       delete config.auditLog;
       await saveConfig(config);

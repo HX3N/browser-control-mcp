@@ -3,13 +3,14 @@ import type { PageRegion } from "@browser-control-mcp/common/extension-messages"
 import {
   isElementTargeted,
   jsValue,
-  PAGE_READ_SOURCE,
   REF_ATTRIBUTE,
-  RESOLVER_SOURCE,
-  VISIBILITY_SOURCE,
-  ROOT_WALKER_SOURCE,
+  RESOLVER_PRELUDE,
   targetLiteral,
 } from "./injected-common";
+import {
+  DEFAULT_OUTLINE_CHAR_THRESHOLD,
+  DEFAULT_OUTLINE_ELEMENT_THRESHOLD,
+} from "./extension-config";
 
 const WIDGET_ROLES = [
   "button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox",
@@ -90,9 +91,11 @@ export const BLOCK_TAGS = [
 const SKIPPED_TAGS = ["script", "style", "noscript", "template", "svg", "canvas", "video", "audio", "object", "embed", "map"];
 
 const SNAPSHOT_HELPERS_SOURCE = `
-${ROOT_WALKER_SOURCE}
-${RESOLVER_SOURCE}
-${VISIBILITY_SOURCE}
+${RESOLVER_PRELUDE}
+var __bcmAriaRoles = new Set(${jsValue(ARIA_ROLES)});
+var __bcmContentNamedNot = new Set(${jsValue(CONTENT_NAMED_NOT)});
+var __bcmSelfEvidentTypes = new Set(${jsValue(SELF_EVIDENT_INPUT_TYPES)});
+
 function __bcmScope(el) {
   var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
   return root && root.querySelectorAll ? root : el.ownerDocument;
@@ -183,7 +186,7 @@ function __bcmName(el) {
 function __bcmNamedByContent(el) {
   var tag = el.tagName.toLowerCase();
   if (tag === 'input' || tag === 'select' || tag === 'textarea') { return false; }
-  return ${jsValue(CONTENT_NAMED_NOT)}.indexOf(__bcmRole(el)) === -1;
+  return !__bcmContentNamedNot.has(__bcmRole(el));
 }
 
 function __bcmEditingHost(el) {
@@ -201,7 +204,7 @@ function __bcmInnerEditable(el) {
 function __bcmRole(el) {
   var tokens = (el.getAttribute('role') || '').trim().split(/\\s+/);
   for (var t = 0; t < tokens.length; t++) {
-    if (${jsValue(ARIA_ROLES)}.indexOf(tokens[t]) !== -1) { return tokens[t]; }
+    if (__bcmAriaRoles.has(tokens[t])) { return tokens[t]; }
   }
 
   var tag = el.tagName.toLowerCase();
@@ -276,8 +279,7 @@ function __bcmDescribe(el, ref, hidden, frame) {
     ref: ref,
     role: __bcmRole(el),
     name: __bcmName(el),
-    tag: tag,
-    selector: __bcmSelector(el)
+    tag: tag
   };
 
   if ((el.getAttribute('role') || '').trim()) { entry.explicitRole = true; }
@@ -301,7 +303,7 @@ function __bcmDescribe(el, ref, hidden, frame) {
   }
   if (tag === 'input') {
     var inputType = (el.getAttribute('type') || 'text').toLowerCase();
-    if (${jsValue(SELF_EVIDENT_INPUT_TYPES)}.indexOf(inputType) === -1) { entry.type = inputType; }
+    if (!__bcmSelfEvidentTypes.has(inputType)) { entry.type = inputType; }
   }
   if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') { entry.disabled = true; }
   if (el.readOnly === true || el.getAttribute('aria-readonly') === 'true') { entry.readonly = true; }
@@ -370,7 +372,7 @@ export interface PageElementItem {
   role: string;
   name: string;
   tag: string;
-  selector: string;
+  selector?: string;
   value?: string;
   placeholder?: string;
   href?: string;
@@ -419,8 +421,6 @@ export interface PageReadResult {
 
 export const MAX_READ_TEXT_CHARS = 400_000;
 const MAX_COLLAPSED_SECTIONS = 30;
-export const DEFAULT_OUTLINE_CHAR_THRESHOLD = 6_000;
-export const DEFAULT_OUTLINE_ELEMENT_THRESHOLD = 100;
 const MAX_OUTLINE_REGIONS = 40;
 const OUTLINE_MIN_SHARE = 0.05;
 const OUTLINE_MIN_CONTROLS = 10;
@@ -434,9 +434,9 @@ const LANDMARK_ROLES = [
 ];
 
 const OUTLINE_SOURCE = `
-function __bcmHighestRef() {
+function __bcmHighestRef(walked) {
   var highest = 0;
-  var stamped = __bcmQueryAll('[${REF_ATTRIBUTE}]');
+  var stamped = __bcmQueryAll('[${REF_ATTRIBUTE}]', null, walked);
   for (var s = 0; s < stamped.length; s++) {
     var seen = /^e(\\d+)$/.exec(stamped[s].getAttribute('${REF_ATTRIBUTE}') || '');
     if (seen) {
@@ -447,7 +447,7 @@ function __bcmHighestRef() {
   return highest;
 }
 
-function __bcmOutline(body, interactive, counted) {
+function __bcmOutline(body, interactive, counted, walked) {
   var measures = new Map();
   function measureChildren(node, m) {
     var kids = node.childNodes;
@@ -475,7 +475,7 @@ function __bcmOutline(body, interactive, counted) {
     return m;
   }
   var popups = new Set();
-  var triggers = __bcmQueryAll('[aria-expanded=true][aria-controls],[aria-expanded=true][aria-owns]');
+  var triggers = __bcmQueryAll('[aria-expanded=true][aria-controls],[aria-expanded=true][aria-owns]', null, walked);
   for (var p = 0; p < triggers.length; p++) {
     var named = ((triggers[p].getAttribute('aria-controls') || '') + ' ' + (triggers[p].getAttribute('aria-owns') || '')).split(/\\s+/);
     var home = triggers[p].getRootNode();
@@ -484,14 +484,16 @@ function __bcmOutline(body, interactive, counted) {
       if (panel) { popups.add(panel); }
     }
   }
+  var landmarkTags = new Set(${jsValue(LANDMARK_TAGS)});
+  var landmarkRoles = new Set(${jsValue([...LANDMARK_ROLES, ...POPUP_ROLES])});
   function isLandmark(el) {
-    if (${jsValue(LANDMARK_TAGS)}.indexOf(el.tagName.toLowerCase()) !== -1) { return true; }
+    if (landmarkTags.has(el.tagName.toLowerCase())) { return true; }
     if (popups.has(el)) { return true; }
     var popup = el.getAttribute('aria-haspopup');
     if (el.matches(interactive) && ((popup !== null && popup !== 'false') ||
         (el.hasAttribute('aria-expanded') && (el.hasAttribute('aria-controls') || el.hasAttribute('aria-owns'))))) { return true; }
     var role = __bcmRole(el);
-    return ${jsValue(LANDMARK_ROLES)}.indexOf(role) !== -1 || ${jsValue(POPUP_ROLES)}.indexOf(role) !== -1;
+    return landmarkRoles.has(role);
   }
   var total = measure(body);
   var minChars = Math.max(200, Math.floor(total.chars * ${jsValue(OUTLINE_MIN_SHARE)}));
@@ -608,8 +610,10 @@ function __bcmOutline(body, interactive, counted) {
 `;
 
 const WALKER_SOURCE = `
-function __bcmIsBlock(tag) { return ${jsValue(BLOCK_TAGS)}.indexOf(tag) !== -1; }
-function __bcmIsSkipped(tag) { return ${jsValue(SKIPPED_TAGS)}.indexOf(tag) !== -1; }
+var __bcmBlockTags = new Set(${jsValue(BLOCK_TAGS)});
+var __bcmSkippedTags = new Set(${jsValue(SKIPPED_TAGS)});
+function __bcmIsBlock(tag) { return __bcmBlockTags.has(tag); }
+function __bcmIsSkipped(tag) { return __bcmSkippedTags.has(tag); }
 function __bcmHeadingLevel(el, tag) {
   var m = /^h([1-6])$/.exec(tag);
   if (m) { return parseInt(m[1], 10); }
@@ -674,6 +678,7 @@ export function buildSnapshotCode(options: {
   outlineChars?: number;
   outlineElements?: number;
   controlsOnly?: boolean;
+  includeSelectors?: boolean;
 }): string {
   const scopeExpression = isElementTargeted(options.target)
     ? `__bcmResolve(${targetLiteral(options.target!)})`
@@ -681,7 +686,6 @@ export function buildSnapshotCode(options: {
 
   return `(function () {
 ${SNAPSHOT_HELPERS_SOURCE}
-${PAGE_READ_SOURCE}
 ${WALKER_SOURCE}
 ${OUTLINE_SOURCE}
   var scopeRoot = ${scopeExpression};
@@ -693,7 +697,9 @@ ${OUTLINE_SOURCE}
     if (!scopeInner) { scopeFrameSrc = scopeRoot.src || scopeRoot.getAttribute('src') || ''; }
   }
 
-  __bcmSeedRefs(__bcmHighestRef());
+  var pageRoots = __bcmRoots(document);
+  var shared = scopeRoot ? undefined : pageRoots;
+  __bcmSeedRefs(__bcmHighestRef(pageRoots));
 
   var interactive = ${jsValue(INTERACTIVE_SELECTOR)};
   var LOOSE_CONTROL = ${jsValue(LOOSE_CONTROL_SELECTOR)};
@@ -702,6 +708,7 @@ ${OUTLINE_SOURCE}
   var maxChars = ${jsValue(MAX_READ_TEXT_CHARS)};
   var full = ${jsValue(options.full === true)};
   var controlsOnly = ${jsValue(options.controlsOnly === true)};
+  var includeSelectors = ${jsValue(options.includeSelectors === true)};
 
   var items = [];
   var chars = 0;
@@ -743,6 +750,7 @@ ${OUTLINE_SOURCE}
     __bcmRemember(ref, el);
     listedElements++;
     var entry = __bcmDescribe(el, ref, !visible, frame);
+    if (includeSelectors) { entry.selector = __bcmSelector(el); }
     if (entry.role === 'generic') { entry.role = guessed ? 'clickable?' : 'clickable'; }
     entry.kind = 'element';
     items.push(entry);
@@ -919,7 +927,7 @@ ${OUTLINE_SOURCE}
   var outlineOmitted;
   if (!scopeRoot && !full && !controlsOnly && document.body &&
       (chars > ${jsValue(options.outlineChars ?? DEFAULT_OUTLINE_CHAR_THRESHOLD)} || totalElements > ${jsValue(options.outlineElements ?? DEFAULT_OUTLINE_ELEMENT_THRESHOLD)})) {
-    var outlined = __bcmOutline(document.body, interactive, counted);
+    var outlined = __bcmOutline(document.body, interactive, counted, pageRoots);
     outline = outlined.regions;
     if (outlined.omitted) { outlineOmitted = outlined.omitted; }
   }
@@ -939,8 +947,8 @@ ${OUTLINE_SOURCE}
     scrollY: Math.round(doc.scrollTop),
     scrollHeight: Math.round(doc.scrollHeight),
     scrollMax: Math.max(0, Math.round(doc.scrollHeight) - Math.round(doc.clientHeight || 0)),
-    collapsed: __bcmCollapsed(start || document.body, ${jsValue(MAX_COLLAPSED_SECTIONS)}),
-    unreachableFrames: __bcmUnreachableFrames(scopeRoot),
+    collapsed: __bcmCollapsed(start || document.body, ${jsValue(MAX_COLLAPSED_SECTIONS)}, shared),
+    unreachableFrames: __bcmUnreachableFrames(scopeRoot, shared),
     scopeUnreachableFrame: scopeFrameSrc === null ? undefined : { src: scopeFrameSrc },
     outline: outline,
     outlineOmitted: outlineOmitted

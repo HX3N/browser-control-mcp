@@ -73,8 +73,10 @@ import {
 import { formatScript } from "./format-script";
 import { buildSnapshotCode, formatPageItems, PageReadResult } from "./page-snapshot";
 import {
-  ELEMENT_RESOLVER_SOURCE,
   isElementTargeted,
+  LIB_INSTALL_CODE,
+  needsOf,
+  RESOLVER_PRELUDE,
   targetLiteral,
 } from "./injected-common";
 import {
@@ -97,8 +99,10 @@ import {
   OutlineRegionMark,
   OverlayResult,
   OverlayState,
+  OVERLAY_INSTALL_CODE,
 } from "./highlight-overlay";
 import {
+  DIALOG_GUARD_PROBE,
   buildDialogGuardCode,
   registerDialogGuard,
   unregisterDialogGuard,
@@ -197,6 +201,7 @@ const MEDIA_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 const WAIT_POLL_INTERVAL_MS = 200;
+const WAIT_WATCH_SLICE_MS = 5000;
 const MAX_ADDED_TEXT_LENGTH = 20_000;
 // Zen hands a new tab the container of the tab in front when tabs.create names none, so the
 // default container has to be named outright to be reached.
@@ -233,7 +238,7 @@ function formatForOverlay(code: string): string {
 
 function buildTargetProbeCode(target: ElementTarget): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   try { return !!__bcmResolve(${targetLiteral(target)}); } catch (err) { return false; }
 })();`;
 }
@@ -276,6 +281,7 @@ export class MessageHandler {
   private shownOutlines: Map<number, PageRegion[]> = new Map();
   private commitWaits: Map<number, (committed: boolean) => void> = new Map();
   private frameByRequest: WeakMap<object, number> = new WeakMap();
+  private tabByRequest: WeakMap<object, Promise<browser.tabs.Tab>> = new WeakMap();
   private attendedTabId: number | undefined;
   private busyTabs: Map<number, number> = new Map();
 
@@ -417,7 +423,7 @@ export class MessageHandler {
     }
 
     if ("expectedOrigin" in req && req.expectedOrigin && "tabId" in req) {
-      await this.ensureExpectedOrigin(req.tabId, req.expectedOrigin);
+      await this.ensureExpectedOrigin(req, req.expectedOrigin);
     }
 
     this.routeFrames(req);
@@ -513,7 +519,7 @@ export class MessageHandler {
     }
     if ("tabId" in req) {
       try {
-        const tab = await browser.tabs.get(req.tabId);
+        const tab = await this.tabOf(req);
         contextUrl = tab.url;
       } catch (error) {
         console.error("Failed to get tab URL for audit log:", error);
@@ -544,10 +550,11 @@ export class MessageHandler {
   }
 
   private async ensureExpectedOrigin(
-    tabId: number,
+    req: { tabId: number },
     expected: string
   ): Promise<void> {
-    const tab = await browser.tabs.get(tabId);
+    const tabId = req.tabId;
+    const tab = await this.tabOf(req);
     await ensureTabAccess(tab);
     if (tab.url && sameOrigin(tab.url, expected)) {
       return;
@@ -692,7 +699,7 @@ export class MessageHandler {
       }
     }
 
-    const current = await this.prepareTabAccess(req.tabId);
+    const current = await this.prepareTabAccess(req);
     await this.attachOverlay(req.tabId, "read", t("overlayNavigate"));
     await delay((await getOverlayTimings()).leadMs);
 
@@ -860,6 +867,7 @@ export class MessageHandler {
   private async awaitDomQuiet(tabId: number): Promise<void> {
     const startedAt = Date.now();
     for (;;) {
+      let wait = WAIT_POLL_INTERVAL_MS;
       try {
         const results = await this.runScript(tabId, {
           code: buildQuietProbeCode(false),
@@ -869,14 +877,16 @@ export class MessageHandler {
         if (probe.sinceMs >= NAVIGATION_QUIET_MS) {
           break;
         }
+        wait = NAVIGATION_QUIET_MS - probe.sinceMs;
       } catch (error) {
         // A document still parsing stalls the first probes; one bad probe must not end the watch.
         console.error("Could not probe tab", tabId, "for quiet:", error);
       }
-      if (Date.now() - startedAt >= NAVIGATION_QUIET_CAP_MS) {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= NAVIGATION_QUIET_CAP_MS) {
         break;
       }
-      await delay(WAIT_POLL_INTERVAL_MS);
+      await delay(Math.min(wait, NAVIGATION_QUIET_CAP_MS - elapsed));
     }
     try {
       await this.runScript(tabId, {
@@ -1051,7 +1061,7 @@ export class MessageHandler {
     const scoped = isElementTargeted(req);
     const offset = Math.max(0, req.offset ?? 0);
 
-    await this.prepareTabAccess(tabId);
+    await this.prepareTabAccess(req);
 
     const frameId = await this.resolveTargetFrame(req);
 
@@ -1069,6 +1079,7 @@ export class MessageHandler {
       includeHidden,
       full: req.full === true || offset > 0,
       controlsOnly: req.controlsOnly === true,
+      includeSelectors: req.includeSelectors === true,
       outlineChars: await getOutlineCharThreshold(),
       outlineElements: await getOutlineElementThreshold(),
     };
@@ -1145,6 +1156,7 @@ export class MessageHandler {
       includeHidden: boolean;
       full?: boolean;
       controlsOnly?: boolean;
+      includeSelectors?: boolean;
     }
   ): Promise<void> {
     const frames = await this.detachedFrames(tabId);
@@ -1157,19 +1169,22 @@ export class MessageHandler {
       outlineElements: Number.MAX_SAFE_INTEGER,
     });
     const wasRead = new Set<string>();
-
-    for (const frame of frames) {
-      let framePage: PageReadResult | undefined;
-      try {
-        const results = await this.runScript(
+    const framePages = await Promise.all(
+      frames.map((frame) =>
+        this.runScript(
           tabId,
           { code, frameId: frame.frameId, matchAboutBlank: true },
           LONG_SCRIPT_STALL_MS
-        );
-        framePage = results?.[0] as PageReadResult | undefined;
-      } catch (error) {
-        continue;
-      }
+        ).then(
+          (results) => results?.[0] as PageReadResult | undefined,
+          () => undefined
+        )
+      )
+    );
+
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i];
+      const framePage = framePages[i];
       if (!framePage) {
         continue;
       }
@@ -1461,7 +1476,7 @@ export class MessageHandler {
     const { correlationId, tabId } = req;
     const scoped = isElementTargeted(req);
 
-    await this.prepareTabAccess(tabId);
+    await this.prepareTabAccess(req);
 
     const frameId = await this.resolveTargetFrame(req);
 
@@ -1552,7 +1567,7 @@ export class MessageHandler {
   ): Promise<void> {
     const { correlationId, tabId, url } = req;
 
-    await this.prepareTabAccess(tabId);
+    await this.prepareTabAccess(req);
 
     // The model must not be able to point the user's cookies at an address of its own choosing:
     // only what list-page-media saw on this page is reachable.
@@ -1601,7 +1616,7 @@ export class MessageHandler {
     req: DownloadFileServerMessage & { correlationId: string }
   ): Promise<void> {
     const { correlationId, tabId } = req;
-    const tab = await this.prepareTabAccess(tabId);
+    const tab = await this.prepareTabAccess(req);
 
     let url: string;
     if (isElementTargeted(req)) {
@@ -1764,13 +1779,22 @@ export class MessageHandler {
 
   // A tab authorized in the popup carries activeTab, which already covers scripting, so
   // asking for a host permission on top of it would be a prompt the user cannot act on.
-  private async prepareTabAccess(tabId: number): Promise<browser.tabs.Tab> {
-    const tab = await browser.tabs.get(tabId);
+  private async prepareTabAccess(req: { tabId: number }): Promise<browser.tabs.Tab> {
+    const tab = await this.tabOf(req);
     const grant = await ensureTabAccess(tab);
     if (!grant.viaTabAuthorization) {
       await this.checkForUrlPermission(tab.url);
     }
-    await this.guardDialogs(tabId);
+    await this.guardDialogs(req.tabId);
+    return tab;
+  }
+
+  private tabOf(req: { tabId: number }): Promise<browser.tabs.Tab> {
+    let tab = this.tabByRequest.get(req);
+    if (!tab) {
+      tab = browser.tabs.get(req.tabId);
+      this.tabByRequest.set(req, tab);
+    }
     return tab;
   }
 
@@ -1781,6 +1805,12 @@ export class MessageHandler {
     runAt: "document_start" | "document_end" = "document_end"
   ): Promise<void> {
     try {
+      if (runAt === "document_end") {
+        const probe = await this.runScript(tabId, { code: DIALOG_GUARD_PROBE, runAt });
+        if (probe?.[0] === true) {
+          return;
+        }
+      }
       const code = buildDialogGuardCode(await this.consoleLevel());
       await this.runScript(tabId, { code, runAt });
     } catch (error) {
@@ -1884,12 +1914,30 @@ export class MessageHandler {
     return frameId;
   }
 
-  // An open dialog suspends the page, so executeScript never settles. Racing it against a timer
-  // is the only way to tell that apart from a slow script, and the tab itself still answers.
   private async runScript(
     tabId: number,
     details: browser.extensionTypes.InjectDetails,
     stallMs: number = SCRIPT_STALL_MS
+  ): Promise<any[]> {
+    const results = await this.raceScript(tabId, details, stallMs);
+    const need = details.allFrames ? null : needsOf(results);
+    if (!need) {
+      return results;
+    }
+    const install = need === "overlay" ? OVERLAY_INSTALL_CODE : LIB_INSTALL_CODE;
+    const again = await this.raceScript(tabId, { ...details, code: `${install}\n${details.code}` }, stallMs);
+    if (needsOf(again)) {
+      throw new Error("The page helpers could not be installed in this document.");
+    }
+    return again;
+  }
+
+  // An open dialog suspends the page, so executeScript never settles. Racing it against a timer
+  // is the only way to tell that apart from a slow script, and the tab itself still answers.
+  private async raceScript(
+    tabId: number,
+    details: browser.extensionTypes.InjectDetails,
+    stallMs: number
   ): Promise<any[]> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stalled = new Promise<never>((_, reject) => {
@@ -2237,7 +2285,7 @@ export class MessageHandler {
     stallMs?: number,
     extras?: OverlayExtras
   ): Promise<void> {
-    await this.prepareTabAccess(req.tabId);
+    await this.prepareTabAccess(req);
 
     if (!(await isBackgroundMode())) {
       await browser.tabs.update(req.tabId, { active: true });
@@ -2345,7 +2393,7 @@ export class MessageHandler {
   private async stageUploadChunk(
     req: UploadChunkServerMessage & { correlationId: string }
   ): Promise<void> {
-    await this.prepareTabAccess(req.tabId);
+    await this.prepareTabAccess(req);
     const frameId = await this.resolveTargetFrame(req);
     await this.attachOverlay(req.tabId, "type", t("overlayUpload"), undefined, {
       frameId,
@@ -2413,7 +2461,7 @@ export class MessageHandler {
   private async sendNetworkRequests(
     req: GetNetworkRequestsServerMessage & { correlationId: string }
   ): Promise<void> {
-    await this.prepareTabAccess(req.tabId);
+    await this.prepareTabAccess(req);
     await this.attachOverlay(req.tabId, "read", t("overlayNetwork"));
     const scope = await getUrlScope();
     const log = readNetworkLog(req.tabId, {
@@ -2495,7 +2543,7 @@ export class MessageHandler {
   private async executeJs(
     req: ExecuteJsServerMessage & { correlationId: string }
   ): Promise<void> {
-    await this.prepareTabAccess(req.tabId);
+    await this.prepareTabAccess(req);
 
     const frameId = this.frameOf(req);
 
@@ -2587,7 +2635,7 @@ export class MessageHandler {
     let frameId: number;
     for (;;) {
       try {
-        await this.prepareTabAccess(req.tabId);
+        await this.prepareTabAccess(req);
         frameId = within
           ? await this.resolveTargetFrame({
               ...req,
@@ -2604,6 +2652,7 @@ export class MessageHandler {
         ) {
           throw error;
         }
+        this.tabByRequest.delete(req);
         await delay(WAIT_POLL_INTERVAL_MS);
       }
     }
@@ -2641,17 +2690,32 @@ export class MessageHandler {
     const startedAt = Date.now();
 
     let probe: WaitProbeResult = { matchCount: 0, satisfied: false };
+    let watching = false;
     // A stalled probe is a page not ready to answer, not a failed wait: keep polling, and hand
     // the stall out only when the deadline passes without the page ever answering.
     while (true) {
+      const watchMs = Math.min(WAIT_WATCH_SLICE_MS, timeoutMs - (Date.now() - startedAt));
+      const watch = watching && watchMs > 0;
       try {
-        const results = await this.runScript(req.tabId, {
-          code,
-          frameId,
-          matchAboutBlank: true,
-        });
-        probe = results[0] as WaitProbeResult;
+        const results = await this.runScript(
+          req.tabId,
+          {
+            code: watch ? buildWaitProbeCode({ selector, state: req.state, within, watchMs }) : code,
+            frameId,
+            matchAboutBlank: true,
+          },
+          watch ? watchMs + SCRIPT_STALL_MS : SCRIPT_STALL_MS
+        );
+        probe = (await results[0]) as WaitProbeResult;
+        watching = true;
       } catch (error) {
+        // A watch cut short, by a navigation among others, hands over to a plain probe, which
+        // fails the way a probe always has.
+        if (watch) {
+          watching = false;
+          await delay(WAIT_POLL_INTERVAL_MS);
+          continue;
+        }
         if (
           !(error instanceof StalledPageError) ||
           Date.now() - startedAt >= timeoutMs
@@ -2664,7 +2728,6 @@ export class MessageHandler {
       if (probe.satisfied || Date.now() - startedAt >= timeoutMs) {
         break;
       }
-      await delay(WAIT_POLL_INTERVAL_MS);
     }
 
     await this.sendResource(

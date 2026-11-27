@@ -261,6 +261,42 @@ describe("stalled pages", () => {
     );
   });
 
+  it("wait-for-page falls back to a plain probe when a watch is cut short", async () => {
+    jest.useFakeTimers();
+    const commands: string[] = [];
+    (browser.tabs.executeScript as jest.Mock).mockImplementation(
+      (_tabId, details) => {
+        const code = String(details.code);
+        if (SUPPORT_MARKERS.some((marker) => code.includes(marker))) {
+          return Promise.resolve(ANY_RESULT);
+        }
+        const kind = code.includes("var watchMs = 0;") ? "probe" : "watch";
+        commands.push(kind);
+        if (kind === "watch") {
+          return Promise.reject(new Error("Message manager disconnected"));
+        }
+        return Promise.resolve([{ matchCount: 0, satisfied: commands.length > 2 }]);
+      }
+    );
+
+    const pending = messageHandler.handleDecodedMessage({
+      cmd: "wait-for-page",
+      tabId: TAB_ID,
+      correlationId: "c15",
+      selector: "#done",
+      state: "visible",
+      timeoutMs: 10_000,
+    } as ServerMessageRequest);
+
+    await jest.advanceTimersByTimeAsync(2_000);
+    await pending;
+
+    expect(commands).toEqual(["probe", "watch", "probe"]);
+    expect(mockClient.sendResourceToServer).toHaveBeenCalledWith(
+      expect.objectContaining({ resource: "page-wait-result", found: true })
+    );
+  });
+
   it("reports a page still parsing as loading, not as frozen", async () => {
     jest.useFakeTimers();
     (browser.tabs.executeScript as jest.Mock).mockImplementation(

@@ -13,15 +13,12 @@ import type {
 } from "@browser-control-mcp/common/server-messages";
 import { CAPTURE, CLICK_COUNT, KEY_REPEAT } from "@browser-control-mcp/common/limits";
 import {
-  ELEMENT_RESOLVER_SOURCE,
-  PAGE_READ_SOURCE,
+  RESOLVER_PRELUDE,
   REF_ATTRIBUTE,
-  SCROLL_ANCHOR_SOURCE,
   SWEEP_EASE_SOURCE,
   isElementTargeted,
   jsValue,
   targetLiteral,
-  VISIBILITY_SOURCE,
 } from "./injected-common";
 import { BLOCK_TAGS, INTERACTIVE_SELECTOR } from "./page-snapshot";
 
@@ -76,85 +73,7 @@ export interface MediaFetchResult {
 
 export const CAPTURE_PADDING_PX = 8;
 
-const VALUE_SETTER_SOURCE = `
-function __bcmSetValue(el, value) {
-  var proto = Object.getPrototypeOf(el);
-  var descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
-  if (descriptor && descriptor.set) {
-    descriptor.set.call(el, value);
-  } else {
-    el.value = value;
-  }
-}
-
-function __bcmNotify(el) {
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-function __bcmSubmitOwner(el) {
-  var form = el.form || (el.closest ? el.closest('form') : null);
-  if (!form) { return false; }
-  if (typeof form.requestSubmit === 'function') {
-    form.requestSubmit();
-  } else {
-    form.submit();
-  }
-  return true;
-}
-
-var __BCM_LEGACY_CODES = {
-  Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ' ': 32,
-  PageUp: 33, PageDown: 34, End: 35, Home: 36,
-  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46
-};
-
-function __bcmCodeName(key) {
-  if (key.length !== 1) { return key; }
-  if (key === ' ') { return 'Space'; }
-  if (/[a-zA-Z]/.test(key)) { return 'Key' + key.toUpperCase(); }
-  if (/[0-9]/.test(key)) { return 'Digit' + key; }
-  return '';
-}
-
-function __bcmLegacyCode(key) {
-  if (Object.prototype.hasOwnProperty.call(__BCM_LEGACY_CODES, key)) {
-    return __BCM_LEGACY_CODES[key];
-  }
-  if (key.length === 1) { return key.toUpperCase().charCodeAt(0); }
-  return 0;
-}
-
-function __bcmKeyEvents(el, key, modifiers) {
-  var legacy = __bcmLegacyCode(key);
-  var init = {
-    key: key,
-    code: __bcmCodeName(key),
-    keyCode: legacy,
-    which: legacy,
-    charCode: 0,
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-    view: el.ownerDocument ? el.ownerDocument.defaultView : window,
-    ctrlKey: modifiers.indexOf('Control') !== -1,
-    shiftKey: modifiers.indexOf('Shift') !== -1,
-    altKey: modifiers.indexOf('Alt') !== -1,
-    metaKey: modifiers.indexOf('Meta') !== -1
-  };
-  var allowed = el.dispatchEvent(new KeyboardEvent('keydown', init));
-  if (allowed && key.length === 1) {
-    var press = {};
-    for (var name in init) { press[name] = init[name]; }
-    press.charCode = key.charCodeAt(0);
-    press.keyCode = key.charCodeAt(0);
-    press.which = key.charCodeAt(0);
-    el.dispatchEvent(new KeyboardEvent('keypress', press));
-  }
-  el.dispatchEvent(new KeyboardEvent('keyup', init));
-  return allowed;
-}
-`;
+const WAIT_WATCH_TICK_MS = 200;
 
 const KEY_DEFAULT_ACTION_SOURCE = `
 function __bcmEditableKind(el) {
@@ -413,68 +332,6 @@ function __bcmDefaultAction(el, key, modifiers) {
 }
 `;
 
-const CLICK_DISPATCH_SOURCE = `
-function __bcmPointerInit(el, buttonIndex, modifiers) {
-  var rect = el.getBoundingClientRect();
-  var mods = modifiers || [];
-  return {
-    bubbles: true,
-    cancelable: true,
-    view: window,
-    clientX: rect.left + rect.width / 2,
-    clientY: rect.top + rect.height / 2,
-    button: buttonIndex,
-    buttons: buttonIndex === 0 ? 1 : buttonIndex === 1 ? 4 : 2,
-    ctrlKey: mods.indexOf('Control') !== -1,
-    shiftKey: mods.indexOf('Shift') !== -1,
-    altKey: mods.indexOf('Alt') !== -1,
-    metaKey: mods.indexOf('Meta') !== -1
-  };
-}
-
-function __bcmDispatchHover(el) {
-  __bcmScrollToAnchor(el, false);
-  var pointerInit = __bcmPointerInit(el, 0, []);
-  pointerInit.buttons = 0;
-  el.dispatchEvent(new PointerEvent('pointerover', pointerInit));
-  el.dispatchEvent(new PointerEvent('pointerenter', pointerInit));
-  el.dispatchEvent(new MouseEvent('mouseover', pointerInit));
-  el.dispatchEvent(new MouseEvent('mouseenter', pointerInit));
-  el.dispatchEvent(new PointerEvent('pointermove', pointerInit));
-  el.dispatchEvent(new MouseEvent('mousemove', pointerInit));
-}
-
-function __bcmDispatchClick(el, buttonIndex, clickCount, modifiers) {
-  __bcmScrollToAnchor(el, false);
-  var pointerInit = __bcmPointerInit(el, buttonIndex, modifiers);
-
-  if (typeof el.focus === 'function') {
-    try { el.focus({ preventScroll: true }); } catch (err) { /* focus is best effort */ }
-  }
-
-  el.dispatchEvent(new MouseEvent('mouseover', pointerInit));
-  el.dispatchEvent(new MouseEvent('mousemove', pointerInit));
-  el.dispatchEvent(new MouseEvent('mousedown', pointerInit));
-  el.dispatchEvent(new MouseEvent('mouseup', pointerInit));
-
-  var plain = !pointerInit.ctrlKey && !pointerInit.shiftKey && !pointerInit.altKey && !pointerInit.metaKey;
-  if (buttonIndex === 0) {
-    for (var i = 0; i < clickCount; i++) {
-      // el.click() cannot carry modifier keys, and a modified click must not run the plain
-      // default action (a link would navigate the tab instead of opening a new one).
-      if (plain) { el.click(); } else { el.dispatchEvent(new MouseEvent('click', pointerInit)); }
-    }
-    if (clickCount > 1) {
-      el.dispatchEvent(new MouseEvent('dblclick', pointerInit));
-    }
-  } else if (buttonIndex === 2) {
-    el.dispatchEvent(new MouseEvent('contextmenu', pointerInit));
-  } else {
-    el.dispatchEvent(new MouseEvent('auxclick', pointerInit));
-  }
-}
-`;
-
 export function buildClickCode(request: ClickElementServerMessage): string {
   const button = request.button ?? "left";
   const buttonIndex = button === "middle" ? 1 : button === "right" ? 2 : 0;
@@ -483,9 +340,7 @@ export function buildClickCode(request: ClickElementServerMessage): string {
   const combo = modifiers.length ? `${modifiers.join("+")}+` : "";
 
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${CLICK_DISPATCH_SOURCE}
+${RESOLVER_PRELUDE}
   var el = __bcmResolve(${targetLiteral(request)});
   if (el.disabled) {
     throw new Error('The element is disabled and cannot be clicked');
@@ -508,9 +363,7 @@ ${CLICK_DISPATCH_SOURCE}
 
 export function buildHoverCode(request: HoverElementServerMessage): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${CLICK_DISPATCH_SOURCE}
+${RESOLVER_PRELUDE}
   var el = __bcmResolve(${targetLiteral(request)});
   var label = __bcmLabel(el);
   __bcmDispatchHover(el);
@@ -529,9 +382,7 @@ ${CLICK_DISPATCH_SOURCE}
 
 export function buildDragCode(request: DragElementServerMessage): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${CLICK_DISPATCH_SOURCE}
+${RESOLVER_PRELUDE}
   var source = __bcmResolve(${targetLiteral(request)});
   var target = __bcmResolve(${targetLiteral(request.to)});
   if (source === target) {
@@ -641,8 +492,7 @@ ${UPLOAD_DECODE_SOURCE}
 
 export function buildUploadFilesCode(request: UploadFilesServerMessage): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
+${RESOLVER_PRELUDE}
 ${UPLOAD_DECODE_SOURCE}
   var el = __bcmResolve(${targetLiteral(request)});
   var label = __bcmLabel(el);
@@ -703,10 +553,7 @@ export function buildTypeCode(request: TypeTextServerMessage): string {
     : "";
 
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${CLICK_DISPATCH_SOURCE}
-${VALUE_SETTER_SOURCE}
+${RESOLVER_PRELUDE}
   var el = __bcmResolve(${targetLiteral(request)});
   if (el.tagName && el.tagName.toLowerCase() === 'select') {
     throw new Error('The element is a <select>; choose one of its options with select-page-option instead');
@@ -767,8 +614,7 @@ ${VALUE_SETTER_SOURCE}
 export function buildPressKeyCode(request: PressKeyServerMessage): string {
   const hasTarget = Boolean(request.ref || request.selector);
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${VALUE_SETTER_SOURCE}
+${RESOLVER_PRELUDE}
 ${KEY_DEFAULT_ACTION_SOURCE}
   var el = ${
     hasTarget
@@ -829,8 +675,7 @@ ${KEY_DEFAULT_ACTION_SOURCE}
 export function buildScrollCode(request: ScrollPageServerMessage): string {
   const hasTarget = Boolean(request.ref || request.selector);
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
+${RESOLVER_PRELUDE}
 ${SWEEP_EASE_SOURCE}
   var doc = document.scrollingElement || document.documentElement;
   var direction = ${jsValue(request.direction)};
@@ -936,8 +781,7 @@ export function buildSelectOptionCode(
   request: SelectOptionServerMessage
 ): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${VALUE_SETTER_SOURCE}
+${RESOLVER_PRELUDE}
   var el = __bcmResolve(${targetLiteral(request)});
   if (el.tagName.toLowerCase() !== 'select') {
     throw new Error('select-option only works on a <select> element, got <' + el.tagName.toLowerCase() + '>');
@@ -1035,30 +879,15 @@ export function buildWaitProbeCode(request: {
   selector: string;
   state?: ElementWaitState;
   within?: ElementTarget;
+  watchMs?: number;
 }): string {
   const state = request.state ?? "visible";
   const scope = isElementTargeted(request.within)
     ? `__bcmResolve(${targetLiteral(request.within!)})`
     : "null";
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   var scope = ${scope};
-  var matches = [];
-  try {
-    var roots = __bcmRoots(scope);
-    for (var r = 0; r < roots.length; r++) {
-      var found = roots[r].querySelectorAll(${jsValue(request.selector)});
-      for (var m = 0; m < found.length; m++) {
-        if (matches.indexOf(found[m]) === -1) { matches.push(found[m]); }
-      }
-    }
-    // querySelectorAll reaches descendants only, so the scope element is matched on its own.
-    if (scope && scope.matches && scope.matches(${jsValue(request.selector)}) && matches.indexOf(scope) === -1) {
-      matches.push(scope);
-    }
-  } catch (err) {
-    throw new Error('Invalid CSS selector ' + ${jsValue(request.selector)} + ': ' + err.message);
-  }
 
   function visible(el) {
     var rect = el.getBoundingClientRect();
@@ -1069,24 +898,80 @@ ${ELEMENT_RESOLVER_SOURCE}
     return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
   }
 
-  var visibleCount = 0;
-  for (var i = 0; i < matches.length; i++) {
-    if (visible(matches[i])) { visibleCount++; }
+  function check() {
+    var matches = [];
+    var seen = new Set();
+    try {
+      var roots = __bcmRoots(scope);
+      for (var r = 0; r < roots.length; r++) {
+        var found = roots[r].querySelectorAll(${jsValue(request.selector)});
+        for (var m = 0; m < found.length; m++) {
+          if (!seen.has(found[m])) { seen.add(found[m]); matches.push(found[m]); }
+        }
+      }
+      // querySelectorAll reaches descendants only, so the scope element is matched on its own.
+      if (scope && scope.matches && scope.matches(${jsValue(request.selector)}) && !seen.has(scope)) {
+        matches.push(scope);
+      }
+    } catch (err) {
+      throw new Error('Invalid CSS selector ' + ${jsValue(request.selector)} + ': ' + err.message);
+    }
+
+    var visibleCount = 0;
+    for (var i = 0; i < matches.length; i++) {
+      if (visible(matches[i])) { visibleCount++; }
+    }
+
+    var state = ${jsValue(state)};
+    var satisfied;
+    if (state === 'attached') {
+      satisfied = matches.length > 0;
+    } else if (state === 'detached') {
+      satisfied = matches.length === 0;
+    } else if (state === 'hidden') {
+      satisfied = visibleCount === 0;
+    } else {
+      satisfied = visibleCount > 0;
+    }
+    return { matchCount: matches.length, satisfied: satisfied };
   }
 
-  var state = ${jsValue(state)};
-  var satisfied;
-  if (state === 'attached') {
-    satisfied = matches.length > 0;
-  } else if (state === 'detached') {
-    satisfied = matches.length === 0;
-  } else if (state === 'hidden') {
-    satisfied = visibleCount === 0;
-  } else {
-    satisfied = visibleCount > 0;
-  }
+  var first = check();
+  var watchMs = ${jsValue(request.watchMs ?? 0)};
+  if (first.satisfied || watchMs <= 0) { return first; }
 
-  return { matchCount: matches.length, satisfied: satisfied };
+  // Visibility can change through styles alone, which no mutation reports, so a timer backs up
+  // the observer.
+  return new Promise(function (resolve) {
+    var done = false;
+    var queued = null;
+    var observer = new MutationObserver(function () {
+      if (!queued) { queued = setTimeout(function () { queued = null; test(); }, 50); }
+    });
+    var timer = setInterval(test, ${WAIT_WATCH_TICK_MS});
+    var cap = setTimeout(function () { finish(); }, watchMs);
+    function finish(result) {
+      if (done) { return; }
+      done = true;
+      observer.disconnect();
+      clearInterval(timer);
+      clearTimeout(cap);
+      clearTimeout(queued);
+      window.removeEventListener('pagehide', onHide, true);
+      if (!result) {
+        try { result = check(); } catch (err) { result = first; }
+      }
+      resolve(result);
+    }
+    function test() {
+      var result;
+      try { result = check(); } catch (err) { return; }
+      if (result.satisfied) { finish(result); }
+    }
+    function onHide() { finish(); }
+    observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    window.addEventListener('pagehide', onHide, true);
+  });
 })();`;
 }
 
@@ -1183,8 +1068,7 @@ export function buildTextWatchCode(
   timeoutMs: number
 ): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${PAGE_READ_SOURCE}
+${RESOLVER_PRELUDE}
 ${TEXT_LINES_SOURCE}
   function scope() { return ${TEXT_SCOPE_SOURCE(scope)}; }
   var el = scope();
@@ -1305,8 +1189,7 @@ ${TEXT_LINES_SOURCE}
 
 export function buildTextResultCode(target: ElementTarget | undefined): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${PAGE_READ_SOURCE}
+${RESOLVER_PRELUDE}
   var held = window.__bcmWatchResult || null;
   try { if (window.__bcmTextWatch) { window.__bcmTextWatch(); window.__bcmTextWatch = null; } } catch (err) { /* nothing was watching */ }
   window.__bcmWatchResult = null;
@@ -1340,8 +1223,7 @@ export function buildFindCode(
   byName = false
 ): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${VISIBILITY_SOURCE}
+${RESOLVER_PRELUDE}
   var phrase = ${jsValue(phrase)}.replace(/\\s+/g, ' ').trim();
   var maxMatches = ${jsValue(maxMatches)};
   var includeHidden = ${jsValue(includeHidden)};
@@ -1500,7 +1382,7 @@ export function buildFrameBoxCode(frameUrl: string): string {
 
 function elementBoxCode(resolver: string): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   function __bcmFrameElement(url) {
     var frames = __bcmQueryAll('iframe,frame');
     for (var i = 0; i < frames.length; i++) {
@@ -1562,7 +1444,7 @@ ${ELEMENT_RESOLVER_SOURCE}
 
 export function buildRegionBoxCode(region: ViewportRegion): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   var region = ${jsValue(region)};
   var viewWidth = document.documentElement.clientWidth || window.innerWidth;
   var viewHeight = document.documentElement.clientHeight || window.innerHeight;
@@ -1600,9 +1482,7 @@ export function buildMediaListCode(
 ): string {
   const scoped = !!(target && (target.ref || target.selector));
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${PAGE_READ_SOURCE}
-${VISIBILITY_SOURCE}
+${RESOLVER_PRELUDE}
   var scope = ${
     scoped ? `__bcmResolve(${targetLiteral(target!)})` : "document.body"
   };
@@ -1715,7 +1595,7 @@ export function buildMediaFetchCode(url: string, maxBytes: number): string {
 
 export function buildDownloadUrlCode(target: ElementTarget): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   var el = __bcmResolve(${targetLiteral(target)});
   var tag = el.tagName.toLowerCase();
   var url = '';
@@ -1745,9 +1625,7 @@ export interface InPageNavigationCheck {
 
 export function buildInPageNavigateCode(url: string): string {
   return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${CLICK_DISPATCH_SOURCE}
+${RESOLVER_PRELUDE}
   var before = location.href;
   var target = new URL(${jsValue(url)}, before);
   if (target.origin !== location.origin || target.href === before) {

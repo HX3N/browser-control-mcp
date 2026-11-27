@@ -58,20 +58,22 @@ export async function listDetachedFrames(
     return [];
   }
 
+  const candidates = frames.filter(
+    (frame) => frame.frameId !== TOP_FRAME_ID && !frame.errorOccurred
+  );
+  const probes = await Promise.all(
+    candidates.map((frame) =>
+      runProbe(frame.frameId, REACHABILITY_PROBE).then(
+        (results) =>
+          results?.[0] as { reachable: boolean; parentReachable?: boolean; url: string } | undefined,
+        () => undefined
+      )
+    )
+  );
   const unreachable = new Map<number, DetachedFrame & { parentReachable: boolean }>();
-  for (const frame of frames) {
-    if (frame.frameId === TOP_FRAME_ID || frame.errorOccurred) {
-      continue;
-    }
-    let probe:
-      | { reachable: boolean; parentReachable?: boolean; url: string }
-      | undefined;
-    try {
-      const results = await runProbe(frame.frameId, REACHABILITY_PROBE);
-      probe = results?.[0];
-    } catch (error) {
-      continue;
-    }
+  for (let i = 0; i < candidates.length; i++) {
+    const frame = candidates[i];
+    const probe = probes[i];
     if (!probe || probe.reachable) {
       continue;
     }

@@ -14,8 +14,10 @@ export const MAX_ROOT_DEPTH = 5;
 export const ROOT_WALKER_SOURCE = `
 function __bcmRoots(start) {
   var roots = [];
+  var seen = new Set();
   function walk(root, depth) {
-    if (!root || depth > ${MAX_ROOT_DEPTH} || roots.indexOf(root) !== -1) { return; }
+    if (!root || depth > ${MAX_ROOT_DEPTH} || seen.has(root)) { return; }
+    seen.add(root);
     roots.push(root);
     // A frame has no light-DOM children, so a walk that starts on one reaches nothing at all.
     if (root.tagName === 'IFRAME' || root.tagName === 'FRAME') {
@@ -40,8 +42,8 @@ function __bcmRoots(start) {
   return roots;
 }
 
-function __bcmUnreachableFrames(scope) {
-  var roots = __bcmRoots(scope);
+function __bcmUnreachableFrames(scope, walked) {
+  var roots = walked || __bcmRoots(scope);
   var out = [];
   for (var i = 0; i < roots.length; i++) {
     if (!roots[i].querySelectorAll) { continue; }
@@ -138,8 +140,8 @@ function __bcmForget(ref) {
   if (ref) { __bcmMemory().delete(ref); }
 }
 
-function __bcmQueryAll(selector, start) {
-  var roots = __bcmRoots(start);
+function __bcmQueryAll(selector, start, walked) {
+  var roots = walked || __bcmRoots(start);
   var found = [];
   for (var i = 0; i < roots.length; i++) {
     var matches = roots[i].querySelectorAll(selector);
@@ -304,23 +306,6 @@ function __bcmWithinPage(el, rect, view) {
 }
 `;
 
-export const ELEMENT_RESOLVER_SOURCE = `
-${ROOT_WALKER_SOURCE}
-${RESOLVER_SOURCE}
-`;
-
-export function isElementTargeted(target?: ElementTarget): boolean {
-  return !!(target && (target.ref || target.selector));
-}
-
-export function targetLiteral(target: ElementTarget): string {
-  return jsValue({
-    ref: target.ref,
-    selector: target.selector,
-    index: target.index,
-  });
-}
-
 export const PAGE_READ_SOURCE = `
 function __bcmFlatText(el, limit) {
   var raw = el.getAttribute('aria-label') || el.innerText || el.textContent || '';
@@ -350,8 +335,8 @@ function __bcmPanelFor(el) {
 }
 
 // Only frame documents are added: a shadow root's text already rides the host's innerText.
-function __bcmReadRoots(scope) {
-  var roots = __bcmRoots(scope);
+function __bcmReadRoots(scope, walked) {
+  var roots = walked || __bcmRoots(scope);
   var out = [scope];
   for (var i = 0; i < roots.length; i++) {
     var root = roots[i];
@@ -372,10 +357,10 @@ function __bcmReadText(scope) {
   return parts.join('\\n\\n');
 }
 
-function __bcmCollapsed(scope, limit) {
+function __bcmCollapsed(scope, limit, walked) {
   var found = [];
   if (!scope || !scope.querySelectorAll) { return found; }
-  var roots = __bcmReadRoots(scope);
+  var roots = __bcmReadRoots(scope, walked);
 
   for (var r = 0; r < roots.length && found.length < limit; r++) {
     var root = roots[r];
@@ -430,3 +415,213 @@ function __bcmCollapsed(scope, limit) {
   return found;
 }
 `;
+
+const VALUE_SETTER_SOURCE = `
+function __bcmSetValue(el, value) {
+  var proto = Object.getPrototypeOf(el);
+  var descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+  if (descriptor && descriptor.set) {
+    descriptor.set.call(el, value);
+  } else {
+    el.value = value;
+  }
+}
+
+function __bcmNotify(el) {
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function __bcmSubmitOwner(el) {
+  var form = el.form || (el.closest ? el.closest('form') : null);
+  if (!form) { return false; }
+  if (typeof form.requestSubmit === 'function') {
+    form.requestSubmit();
+  } else {
+    form.submit();
+  }
+  return true;
+}
+
+var __BCM_LEGACY_CODES = {
+  Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ' ': 32,
+  PageUp: 33, PageDown: 34, End: 35, Home: 36,
+  ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46
+};
+
+function __bcmCodeName(key) {
+  if (key.length !== 1) { return key; }
+  if (key === ' ') { return 'Space'; }
+  if (/[a-zA-Z]/.test(key)) { return 'Key' + key.toUpperCase(); }
+  if (/[0-9]/.test(key)) { return 'Digit' + key; }
+  return '';
+}
+
+function __bcmLegacyCode(key) {
+  if (Object.prototype.hasOwnProperty.call(__BCM_LEGACY_CODES, key)) {
+    return __BCM_LEGACY_CODES[key];
+  }
+  if (key.length === 1) { return key.toUpperCase().charCodeAt(0); }
+  return 0;
+}
+
+function __bcmKeyEvents(el, key, modifiers) {
+  var legacy = __bcmLegacyCode(key);
+  var init = {
+    key: key,
+    code: __bcmCodeName(key),
+    keyCode: legacy,
+    which: legacy,
+    charCode: 0,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: el.ownerDocument ? el.ownerDocument.defaultView : window,
+    ctrlKey: modifiers.indexOf('Control') !== -1,
+    shiftKey: modifiers.indexOf('Shift') !== -1,
+    altKey: modifiers.indexOf('Alt') !== -1,
+    metaKey: modifiers.indexOf('Meta') !== -1
+  };
+  var allowed = el.dispatchEvent(new KeyboardEvent('keydown', init));
+  if (allowed && key.length === 1) {
+    var press = {};
+    for (var name in init) { press[name] = init[name]; }
+    press.charCode = key.charCodeAt(0);
+    press.keyCode = key.charCodeAt(0);
+    press.which = key.charCodeAt(0);
+    el.dispatchEvent(new KeyboardEvent('keypress', press));
+  }
+  el.dispatchEvent(new KeyboardEvent('keyup', init));
+  return allowed;
+}
+`;
+
+const CLICK_DISPATCH_SOURCE = `
+function __bcmPointerInit(el, buttonIndex, modifiers) {
+  var rect = el.getBoundingClientRect();
+  var mods = modifiers || [];
+  return {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2,
+    button: buttonIndex,
+    buttons: buttonIndex === 0 ? 1 : buttonIndex === 1 ? 4 : 2,
+    ctrlKey: mods.indexOf('Control') !== -1,
+    shiftKey: mods.indexOf('Shift') !== -1,
+    altKey: mods.indexOf('Alt') !== -1,
+    metaKey: mods.indexOf('Meta') !== -1
+  };
+}
+
+function __bcmDispatchHover(el) {
+  __bcmScrollToAnchor(el, false);
+  var pointerInit = __bcmPointerInit(el, 0, []);
+  pointerInit.buttons = 0;
+  el.dispatchEvent(new PointerEvent('pointerover', pointerInit));
+  el.dispatchEvent(new PointerEvent('pointerenter', pointerInit));
+  el.dispatchEvent(new MouseEvent('mouseover', pointerInit));
+  el.dispatchEvent(new MouseEvent('mouseenter', pointerInit));
+  el.dispatchEvent(new PointerEvent('pointermove', pointerInit));
+  el.dispatchEvent(new MouseEvent('mousemove', pointerInit));
+}
+
+function __bcmDispatchClick(el, buttonIndex, clickCount, modifiers) {
+  __bcmScrollToAnchor(el, false);
+  var pointerInit = __bcmPointerInit(el, buttonIndex, modifiers);
+
+  if (typeof el.focus === 'function') {
+    try { el.focus({ preventScroll: true }); } catch (err) { /* focus is best effort */ }
+  }
+
+  el.dispatchEvent(new MouseEvent('mouseover', pointerInit));
+  el.dispatchEvent(new MouseEvent('mousemove', pointerInit));
+  el.dispatchEvent(new MouseEvent('mousedown', pointerInit));
+  el.dispatchEvent(new MouseEvent('mouseup', pointerInit));
+
+  var plain = !pointerInit.ctrlKey && !pointerInit.shiftKey && !pointerInit.altKey && !pointerInit.metaKey;
+  if (buttonIndex === 0) {
+    for (var i = 0; i < clickCount; i++) {
+      // el.click() cannot carry modifier keys, and a modified click must not run the plain
+      // default action (a link would navigate the tab instead of opening a new one).
+      if (plain) { el.click(); } else { el.dispatchEvent(new MouseEvent('click', pointerInit)); }
+    }
+    if (clickCount > 1) {
+      el.dispatchEvent(new MouseEvent('dblclick', pointerInit));
+    }
+  } else if (buttonIndex === 2) {
+    el.dispatchEvent(new MouseEvent('contextmenu', pointerInit));
+  } else {
+    el.dispatchEvent(new MouseEvent('auxclick', pointerInit));
+  }
+}
+`;
+
+export const ELEMENT_RESOLVER_SOURCE = `
+${ROOT_WALKER_SOURCE}
+${RESOLVER_SOURCE}
+`;
+
+export function fnv1a(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+const LIB_SOURCE = `
+${ELEMENT_RESOLVER_SOURCE}
+${VISIBILITY_SOURCE}
+${SCROLL_ANCHOR_SOURCE}
+${PAGE_READ_SOURCE}
+${VALUE_SETTER_SOURCE}
+${CLICK_DISPATCH_SOURCE}
+`;
+
+const LIB_NAMES = Array.from(
+  LIB_SOURCE.matchAll(/^function (__bcm\w+)\(/gm),
+  (match) => match[1]
+);
+
+export const LIB_VERSION = fnv1a(LIB_SOURCE);
+
+export const NEEDS_PREFIX = "__bcmNeeds:";
+
+export function needsOf(results: unknown): "lib" | "overlay" | null {
+  if (!Array.isArray(results) || results.length !== 1) {
+    return null;
+  }
+  if (results[0] === `${NEEDS_PREFIX}lib`) {
+    return "lib";
+  }
+  if (results[0] === `${NEEDS_PREFIX}overlay`) {
+    return "overlay";
+  }
+  return null;
+}
+
+export const LIB_INSTALL_CODE = `(function () { window.__bcmLib = (function () {
+${LIB_SOURCE}
+ return { v: ${jsValue(LIB_VERSION)}, ${LIB_NAMES.map((name) => `${name}: ${name}`).join(", ")} }; })(); })();`;
+
+// Must be the first statement of a builder: a sentinel return has to leave no side effect behind.
+export function libPrelude(need: "lib" | "overlay", extraMissing = ""): string {
+  return `var __bcmL; try { __bcmL = window.__bcmLib; if (!__bcmL || __bcmL.v !== ${jsValue(LIB_VERSION)}${extraMissing}) { __bcmL = null; } } catch (e) { __bcmL = null; } if (!__bcmL) { return ${jsValue(NEEDS_PREFIX + need)}; } var ${LIB_NAMES.map((name) => `${name} = __bcmL.${name}`).join(", ")};`;
+}
+
+export const RESOLVER_PRELUDE = libPrelude("lib");
+
+export function isElementTargeted(target?: ElementTarget): boolean {
+  return !!(target && (target.ref || target.selector));
+}
+
+export function targetLiteral(target: ElementTarget): string {
+  return jsValue({
+    ref: target.ref,
+    selector: target.selector,
+    index: target.index,
+  });
+}

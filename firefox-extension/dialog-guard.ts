@@ -12,6 +12,8 @@ function consoleMethods(level: ConsoleLevel): string[] {
   return level === "off" ? [] : CONSOLE_METHODS[level];
 }
 
+export const DIALOG_GUARD_PROBE = "window.__bcmDialogGuard === true;";
+
 // Reports are queued rather than sent where they happen: the dialog and console hooks run with
 // page code on the stack, and the extension APIs are silently out of reach until it unwinds.
 export function buildDialogGuardCode(level: ConsoleLevel = "off"): string {

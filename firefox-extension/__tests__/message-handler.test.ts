@@ -4,6 +4,7 @@ import type { ServerMessageRequest } from "@browser-control-mcp/common";
 import { ExtensionConfig } from "../extension-config";
 import { grantTabAuthorization, revokeTabAuthorization } from "../tab-authorization";
 import { forgetPageEvents, recordPageEvent } from "../page-events";
+import { DIALOG_GUARD_PROBE } from "../dialog-guard";
 
 // Mock the WebsocketClient
 jest.mock("../client", () => {
@@ -304,6 +305,19 @@ describe("MessageHandler", () => {
         ).rejects.toThrow(/has not been authorized/);
 
         expect(browser.tabs.executeScript).not.toHaveBeenCalled();
+      });
+
+      it("asks for the tab once for the origin check, the audit log and the access check", async () => {
+        allowTab({ url: "https://example.com/cart" });
+        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
+          { target: "button", detail: "Clicked", url: "https://example.com/cart" },
+        ]);
+
+        await messageHandler.handleDecodedMessage(clickRequest);
+
+        const before = (browser.tabs.get as jest.Mock).mock.calls.length;
+        await messageHandler.handleDecodedMessage({ ...clickRequest });
+        expect((browser.tabs.get as jest.Mock).mock.calls.length - before).toBe(2);
       });
 
       it("acts when the tab is still on the origin that was read", async () => {
@@ -1560,6 +1574,30 @@ describe("MessageHandler", () => {
         expect(injected).toHaveLength(2);
         expect(injected[0][0]).toBe(77);
         expect(injected[0][1].runAt).toBe("document_start");
+      });
+
+      it.each([
+        [true, 0],
+        [false, 1],
+      ])("with a guard already in the page (%s), a command sends the whole guard %i times", async (installed, sent) => {
+        allowTab();
+        (browser.tabs.executeScript as jest.Mock).mockImplementation(
+          async (_tabId: number, details: { code: string }) => [
+            details.code === DIALOG_GUARD_PROBE
+              ? installed
+              : { target: "input", detail: "Pressed a", url: "https://example.com" },
+          ]
+        );
+
+        await messageHandler.handleDecodedMessage({
+          cmd: "press-key",
+          tabId: 123,
+          key: "a",
+          modifiers: [],
+          correlationId: "test-correlation-id",
+        });
+
+        expect(guardInjections()).toHaveLength(sent);
       });
 
       it("leaves tabs the session never touched alone", async () => {

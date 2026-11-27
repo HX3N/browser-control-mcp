@@ -63,11 +63,25 @@ function onErrorOccurred(
   settle(details.requestId, details.timeStamp, { error: details.error });
 }
 
-export function startNetworkLog(): void {
-  const filter = { urls: ["<all_urls>"] };
-  browser.webRequest.onBeforeRequest.addListener(onBeforeRequest, filter);
-  browser.webRequest.onCompleted.addListener(onCompleted, filter);
-  browser.webRequest.onErrorOccurred.addListener(onErrorOccurred, filter);
+let listening = false;
+
+export function setNetworkLogEnabled(enabled: boolean): void {
+  if (enabled === listening) {
+    return;
+  }
+  listening = enabled;
+  if (enabled) {
+    const filter = { urls: ["<all_urls>"] };
+    browser.webRequest.onBeforeRequest.addListener(onBeforeRequest, filter);
+    browser.webRequest.onCompleted.addListener(onCompleted, filter);
+    browser.webRequest.onErrorOccurred.addListener(onErrorOccurred, filter);
+    return;
+  }
+  browser.webRequest.onBeforeRequest.removeListener(onBeforeRequest);
+  browser.webRequest.onCompleted.removeListener(onCompleted);
+  browser.webRequest.onErrorOccurred.removeListener(onErrorOccurred);
+  byTabId.clear();
+  openByRequestId.clear();
 }
 
 export function readNetworkLog(

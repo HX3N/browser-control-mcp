@@ -1,5 +1,13 @@
 import type { ElementTarget } from "@browser-control-mcp/common/server-messages";
-import { ELEMENT_RESOLVER_SOURCE, SCROLL_ANCHOR_SOURCE, jsValue, targetLiteral } from "./injected-common";
+import {
+    LIB_INSTALL_CODE,
+    LIB_VERSION,
+    RESOLVER_PRELUDE,
+    fnv1a,
+    jsValue,
+    libPrelude,
+    targetLiteral,
+} from "./injected-common";
 import { overlayRuntime } from "./overlay-runtime";
 import markSvg from "./assets/claude_icon.svg";
 
@@ -11,7 +19,18 @@ export interface OverlayResult {
     wasInView: boolean;
 }
 
-const OVERLAY_RUNTIME_SOURCE = `(${overlayRuntime.toString()})();`;
+const OVERLAY_RUNTIME_SOURCE = overlayRuntime.toString();
+
+const OVERLAY_VERSION = fnv1a(OVERLAY_RUNTIME_SOURCE + markSvg + LIB_VERSION);
+
+// The runtime's free __bcmRect binds to the local var declared before it is called.
+export const OVERLAY_INSTALL_CODE = `${LIB_INSTALL_CODE}
+(function () { var old = null; try { old = window.__bcmOverlay; if (old && old.v === ${jsValue(OVERLAY_VERSION)}) { return; } } catch (e) {} try { if (old) { old.detach(); } } catch (e) {} window.__bcmOverlay = undefined; var __bcmRect = window.__bcmLib.__bcmRect; (${OVERLAY_RUNTIME_SOURCE})(); window.__bcmOverlay.v = ${jsValue(OVERLAY_VERSION)}; window.__bcmOverlay.setMarkSvg(${jsValue(markSvg)}); })();`;
+
+const ATTACH_PRELUDE = libPrelude(
+    "overlay",
+    ` || !window.__bcmOverlay || window.__bcmOverlay.v !== ${jsValue(OVERLAY_VERSION)}`
+);
 
 export interface AttachRequest {
     status: string;
@@ -37,16 +56,13 @@ export function buildAttachOverlayCode(request: AttachRequest): string {
     const target = request.target ? targetLiteral(request.target) : "null";
     const drop = request.drop ? targetLiteral(request.drop) : "null";
     return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
-${SCROLL_ANCHOR_SOURCE}
-${OVERLAY_RUNTIME_SOURCE}
+${ATTACH_PRELUDE}
   window.__bcmOverlay.attach({
     status: ${jsValue(request.status)},
     state: ${jsValue(request.state)},
     detail: ${jsValue(request.detail ?? "")},
     scriptLabel: ${jsValue(request.scriptLabel ?? "")},
     markTab: ${jsValue(request.markTab)},
-    markSvg: ${jsValue(markSvg)},
     showAurora: ${jsValue(request.showAurora)},
     showBadge: ${jsValue(request.showBadge)},
     idleStatus: ${jsValue(request.idleStatus)},
@@ -123,7 +139,7 @@ export interface OutlineRegionMark {
 
 export function buildOutlineOverlayCode(regions: OutlineRegionMark[]): string {
     return `(function () {
-${ELEMENT_RESOLVER_SOURCE}
+${RESOLVER_PRELUDE}
   if (!window.__bcmOverlay || !window.__bcmOverlay.showRegions) { return 0; }
   var marks = ${jsValue(regions)};
   var list = [];
