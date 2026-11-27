@@ -541,7 +541,7 @@ defineTool(
       return {
         content: [
           { type: "text", text: outlineText(page) },
-          ...notice(frameNotice(page.unreachableFrames)),
+          ...notice(frameNotice(page.unreachableFrames, true)),
           ...dialogNotice(page),
         ],
       };

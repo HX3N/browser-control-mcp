@@ -5,6 +5,7 @@ import type {
 import {
   collapsedNotice,
   findText,
+  frameNotice,
   outlineText,
   readHeader,
 } from "../../mcp-server/read-output";
@@ -73,6 +74,15 @@ describe("outline and notices", () => {
       { label: "More", kind: "expandable", chars: 40 },
     ]);
     expect(text?.split("\n").pop()).toBe('- "More" expandable ~40ch x2');
+  });
+
+  it("words the frame notice for an outline apart from a full read", () => {
+    const frames = [{ src: "https://other.example/", width: 300, height: 200 }];
+    expect(frameNotice(frames, true)?.split("\n")[0]).toBe(
+      "1 frame(s) are not in the outline; read with full: true to include the ones this tool can reach, or open one's URL in a tab to work inside it:"
+    );
+    expect(frameNotice(frames)?.split("\n")[0]).toContain("could not be read and are not above");
+    expect(frameNotice([], true)).toBeNull();
   });
 });
 

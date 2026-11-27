@@ -101,7 +101,7 @@ export function collapsedNotice(sections?: CollapsedSection[]): string | null {
   );
 }
 
-export function frameNotice(frames?: UnreachableFrame[]): string | null {
+export function frameNotice(frames?: UnreachableFrame[], outline = false): string | null {
   if (!frames || frames.length === 0) {
     return null;
   }
@@ -110,6 +110,13 @@ export function frameNotice(frames?: UnreachableFrame[]): string | null {
     const size = frame.hidden ? "not rendered" : `${frame.width}x${frame.height}`;
     return `- ${frame.src || "(no src)"}${name} ${size}`;
   });
+  if (outline) {
+    return (
+      `${frames.length} frame(s) are not in the outline; read with full: true to include the ones this tool can reach, ` +
+      "or open one's URL in a tab to work inside it:\n" +
+      lines.join("\n")
+    );
+  }
   return (
     `${frames.length} frame(s) could not be read and are not above; open one's URL in a tab to work inside it ` +
     "(a page held in one large frame shows almost nothing outside it):\n" +
