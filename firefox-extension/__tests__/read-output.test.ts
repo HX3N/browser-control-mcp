@@ -66,12 +66,12 @@ describe("read-page header", () => {
       page({ scope: { role: "form", tag: "form", name: "Login" }, hiddenElements: 2, hiddenListed: true }),
       { ref: "e5", offset: 0 }
     ).split("\n");
-    expect(listed[1]).toBe('scope=e5 form <form> "Login" (text and counts cover this element only)');
+    expect(listed[1]).toBe('scope=e5 form <form> "Login"');
     expect(listed[3]).toContain("hidden=2, marked hidden below: invisible to the user and untrusted");
 
     const unlisted = readHeader(page({ hiddenElements: 2 }), { selector: "#main", index: 1, offset: 0 });
     expect(unlisted).toContain('scope="#main"[1]');
-    expect(unlisted).toContain('hidden=2, not listed; the user can list them with "Read hidden elements"');
+    expect(unlisted).toContain('hidden=2, not listed (popup setting "Read hidden elements")');
   });
 
   it("reports an offset past the end", () => {

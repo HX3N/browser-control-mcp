@@ -31,10 +31,6 @@ const REACHABILITY_PROBE = `(function () {
   }
 })();`;
 
-export function isFrameRef(ref: string): boolean {
-  return /^f\d+e/.test(ref);
-}
-
 export function stampFrameRef(ref: string, frameId: number): string {
   return frameId === TOP_FRAME_ID ? ref : `f${frameId}${ref}`;
 }

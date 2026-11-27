@@ -19,7 +19,7 @@ import type {
   UploadFile,
 } from "@browser-control-mcp/common";
 import { consoleSummary, dialogSummary, behindTabSummary } from "./util";
-import { collapsedNotice, findText, frameNotice, outlineText, readHeader } from "./read-output";
+import { collapsedNotice, findText, frameNotice, outlineText, readHeader, scrollField } from "./read-output";
 import {
   CAPTURE,
   CLICK_COUNT,
@@ -217,19 +217,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function scrollLine(result: {
-  scrollY: number;
-  scrollMax: number;
-}): string {
-  if (result.scrollMax <= 0) {
-    return "The page does not scroll";
-  }
-  return (
-    `Scroll position ${result.scrollY} of ${result.scrollMax}` +
-    (result.scrollY >= result.scrollMax ? " (the bottom)" : "")
-  );
-}
-
 function notice(text: string | null): { type: "text"; text: string }[] {
   return text ? [{ type: "text", text }] : [];
 }
@@ -286,12 +273,10 @@ defineTool(
   "open-browser-tab",
   `
     Open a new tab. container names the Firefox container to open in, spelled as list-open-tabs
-    prints it; without it the tab follows the one the user is on. The user's popup setting can
-    take that choice back, so the answer names the container the tab landed in. Use newWindow
-    when the page has to animate, lazy-load or scroll smoothly while you work: a tab behind
-    another tab may pause or slow those. The user's popup setting decides the window as well: it
-    can keep every tab in the user's window, ignoring newWindow, or open every tab in an agent
-    window without it. The answer says when the tab is in an agent window.
+    prints it; without it the tab follows the one the user is on. The user's popup settings can
+    override container and newWindow; the answer says so. Use newWindow when the page has to
+    animate, lazy-load or scroll smoothly while you work: a tab behind another tab may pause or
+    slow those.
   `,
   { title: "Open a new tab", readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   {
@@ -300,7 +285,7 @@ defineTool(
     newWindow: z
       .boolean()
       .optional()
-      .describe("Ask for an agent window of your own, running even behind others; the user's setting may override it"),
+      .describe("Ask for an agent window of your own; the user's setting may override it"),
   },
   async ({ url, container, newWindow }) => {
     const opened = await browserApi.openTab(url, container, newWindow);
@@ -500,11 +485,10 @@ defineTool(
     text as plain lines, each control as one line with a ref the interaction tools accept:
     [e12] role, its <tag> unless the role implies it, "name", then states (checked, collapsed,
     disabled...) and key="value" pairs, e.g. [e7] combobox "Country" options=["Korea","Japan"]
-    values=["kr","jp"] selected=["kr"]. "clickable" is a control told by its handler or focusability
-    alone; "clickable?" is a guess from the pointer cursor.
-    "ref" or "selector" reads one element only; refs outside the scope survive and new ones are
-    numbered above them. Frames and shadow roots are included; a cross-origin frame follows the
-    page under a "## frame host/path" heading and its refs read f3e12.
+    values=["kr","jp"] selected=["kr"]. "clickable": from a handler or focusability; "clickable?":
+    guessed from the pointer cursor.
+    "ref" or "selector" reads one element only. Frames and shadow roots are included; a frame
+    follows the page under a "## frame host/path" heading.
     A large page read whole comes back as an outline of its regions.
   `,
   { title: "Read a page", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
@@ -518,7 +502,7 @@ defineTool(
       .boolean()
       .default(false)
       .describe(
-        "List the interactive elements alone, without the page text; the index to reach for when the question is what can be clicked or typed into, not what the page says"
+        "Interactive elements only, no page text; for what can be clicked or typed into"
       ),
     offset: z
       .number()
@@ -536,12 +520,12 @@ defineTool(
     includeSelectors: z
       .boolean()
       .default(false)
-      .describe("Also list each element's CSS selector (costs many tokens); needed for wait-for-page"),
+      .describe("Also list CSS selectors (many tokens); needed for wait-for-page"),
     includeHrefs: z
       .boolean()
       .default(false)
       .describe(
-        "Also list where each link points, needed to navigate by URL; without it links show their text alone (costs many tokens on a link-heavy page)"
+        "Also list link URLs, needed to navigate by URL (many tokens on link-heavy pages); otherwise links show text only"
       ),
     ...elementTargetShape,
   },
@@ -578,15 +562,13 @@ defineTool(
 defineTool(
   "find-text-in-page",
   `
-    Find a phrase in a tab, highlight the matches like the browser's find bar, and return each
-    with a ref and the text around it. The ref is on the block holding the match - a paragraph, a
-    comment, a row - and the controls inside it follow with refs of their own, so the button beside
-    the phrase can be clicked at once; read-page with the block's ref shows the rest of it.
-    Use this to locate one item on a long page; do not walk the page one element at a time.
-    The phrase is matched against rendered text. When
-    no rendered text matches, the controls are searched by name instead - aria-label, placeholder,
-    title, alt, name - which is how a search box named only by its placeholder is found; those
-    matches say which attribute carried the phrase.
+    Find a phrase in a tab, highlight the matches, and return each with a ref and the text around
+    it. The ref is on the block holding the match (paragraph, comment, row); controls inside it
+    follow with their own refs, so a button beside the phrase can be clicked at once. read-page
+    with the block's ref shows the rest. Use it to locate one item on a long page instead of
+    walking the page. The phrase is matched against rendered text; if none matches, controls are
+    searched by aria-label, placeholder, title, alt or name (how a search box named only by its
+    placeholder is found) and the match says which attribute.
   `,
   { title: "Find text on a page", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   {
@@ -602,7 +584,7 @@ defineTool(
     caseSensitive: z
       .boolean()
       .default(false)
-      .describe("Match the phrase exactly as written, including case"),
+      .describe("Case-sensitive match"),
   },
   async ({ tabId, queryPhrase, maxMatches, caseSensitive }) => {
     const found = await browserApi.findHighlight(
@@ -744,7 +726,7 @@ function formatInteraction(result: {
     `${result.action} on ${result.target}`,
     result.detail,
     `Page is now at ${result.url}`,
-    scrollLine(result),
+    scrollField(result),
     behindTabSummary(result),
     dialogSummary(result),
     consoleSummary(result),
@@ -969,8 +951,8 @@ defineTool(
     "Choose file" button: that opens a native picker nobody can drive. Find the input with
     read-page and pass its ref, or a selector such as input[type=file] when it is hidden.
     Use paths the user gave you or files you produced for them, never a path you guessed. There
-    is no size limit: a large file is sent to the page in pieces, which takes proportionally
-    longer. It works only when the user has switched it on in the extension.
+    is no size limit; large files take longer. It works only when the user has switched it on in
+    the extension.
   `,
   { title: "Attach files", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   {
@@ -981,7 +963,7 @@ defineTool(
       .array(z.string())
       .min(1)
       .max(10)
-      .describe("Absolute paths of the files to attach"),
+      .describe("Absolute file paths"),
   },
   async ({ tabId, paths, ...target }) => {
     const resolved = paths.map((filePath) => path.resolve(filePath));
@@ -1051,13 +1033,12 @@ defineTool(
 defineTool(
   "resize-browser-window",
   `
-    Resize or move the window holding a tab, to check a layout at a given width, give a page more
-    room, or set your own window aside on the screen. Give any of width, height, left and top;
-    what is left out stays. The size is the outer window in CSS pixels, so the viewport is a little
-    smaller; read the exact viewport from the next screenshot. left and top are screen
-    coordinates of the window's corner. A maximized or full-screen window is put back to a normal
-    window first, and the browser may clamp the size and place to the screen. Your own window
-    from open-browser-tab newWindow can be resized and moved even with this tool switched off.
+    Resize or move the window holding a tab, to check a layout at a width or set your own window
+    aside. Give any of width, height, left and top; what is left out stays. The size is the outer
+    window in CSS pixels, so the viewport is a little smaller; read the exact viewport from the
+    next screenshot. left and top are screen coordinates of the window's corner. The browser may
+    clamp size and place to the screen. Your own newWindow window can be resized and moved even
+    with this tool switched off.
   `,
   { title: "Resize the window", readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   {
@@ -1091,9 +1072,9 @@ defineTool(
   `
     List the HTTP requests a tab made since its current page started loading: method, URL,
     resource type, status or error, cache hit, and duration. Bodies and headers are not recorded.
-    Use it to see which API a click called, whether a request failed, or what a page loads on its
-    own. urlPattern keeps the list short - "/api/", or a host name; clear drops what was listed so
-    the next call shows only new requests. The list is emptied when the tab navigates.
+    Use it to see which API a click called or whether a request failed. urlPattern keeps the
+    list short - "/api/", or a host name; clear drops what was listed so the next call shows
+    only new requests.
   `,
   { title: "Read network requests", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   {
@@ -1112,7 +1093,7 @@ defineTool(
       .min(1)
       .max(NETWORK_REQUESTS.max)
       .default(NETWORK_REQUESTS.default)
-      .describe("Maximum requests to list, most recent first"),
+      .describe("Maximum requests to list, the most recent ones"),
   },
   async ({ tabId, urlPattern, clear, limit }) => {
     const result = await browserApi.getNetworkRequests(
@@ -1217,24 +1198,21 @@ defineTool(
 defineTool(
   "press-key-in-tab",
   `
-    Dispatch a key press on an element or on whatever has focus. Use KeyboardEvent.key names:
-    Enter, Tab, Escape, ArrowDown or a single character.
-    The common default actions are performed unless the page cancels the event: Enter submits the
-    owning form, except in a textarea or contenteditable where it inserts a line break; the
-    editing and caret keys (arrows, Home/End, Backspace/Delete, select-all/undo/redo) work as
-    usual, Control widening a move to whole words or the whole field; outside a field, the
-    arrow, Page and Home/End keys scroll the focused list or the page. The clipboard is out of
-    reach: copy, cut and paste shortcuts only dispatch the event for the page to handle, so use
+    Dispatch a key press on an element or on whatever has focus.
+    Default actions run unless the page cancels the event: Enter submits the form (a line break
+    in a textarea or contenteditable); editing and caret keys work as usual, Control widening a
+    move to words or the whole field; outside a field, arrow, Page and Home/End keys scroll the
+    focused list or page. Copy, cut and paste only dispatch the event: use
     type-into-page-element to enter text.
   `,
   { title: "Press a key", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   {
     tabId: z.number(),
-    key: z.string().describe("A KeyboardEvent.key value such as Enter or Tab"),
+    key: z.string().describe("KeyboardEvent.key value: Enter, Tab, Escape, ArrowDown or a single character"),
     modifiers: z
       .array(z.enum(["Control", "Shift", "Alt", "Meta"]))
       .default([])
-      .describe("Modifier keys held down during the press"),
+      .describe("Modifier keys held down"),
     repeat: z
       .number()
       .int()
@@ -1324,12 +1302,11 @@ defineTool(
 defineTool(
   "execute-javascript-in-tab",
   `
-    Run JavaScript in a tab. The code is a function body: only what a return statement hands back
-    comes out. Await is available, and returned Promises are settled before serialisation. It runs
+    Run JavaScript in a tab. The code is a function body: only what it returns comes out. It runs
     in the extension's content script sandbox: the DOM is available, the page's own globals are not
-    - reach those through window.wrappedJSObject. The result is serialised to text, and DOM nodes
-    are summarised rather than dumped. Code still running after the 10-second command budget is not
-    cancelled and may finish later.
+    - reach those through window.wrappedJSObject. The result is serialised; DOM nodes are
+    summarised. Code still running after the 10-second command budget is not cancelled and may
+    finish later.
   `,
   { title: "Run JavaScript", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   {
@@ -1338,13 +1315,13 @@ defineTool(
     code: z
       .string()
       .describe(
-        "Async-capable function body, such as: await Promise.resolve(); return document.title;"
+        "Function body, may await; such as: return document.title;"
       ),
     frameRef: z
       .string()
       .optional()
       .describe(
-        "A ref such as f3e12 from inside a frame; the code runs in that frame's document"
+        "A frame ref such as f3e12; the code runs in that frame's document"
       ),
   },
   async ({ tabId, code, expectedOrigin, frameRef }) => {
@@ -1364,21 +1341,19 @@ defineTool(
 defineTool(
   "wait-for-page",
   `
-    Wait for a tab to change, in one of two ways.
+    Wait for a tab to change.
     With "selector": wait until it reaches the requested state, then report whether it got there.
-    Use it after an action that triggers loading, rather than retrying a click that failed
-    because the page had not rendered. Matched inside same-origin frames and shadow roots too.
-    Without "selector": block until the page's text changes, then return only the text that
-    arrived - the way to follow a chat, a feed or a job reporting progress in one round trip.
-    Nothing is lost between calls: each picks up where the last stopped, and read-page does not
-    move that point, so a line a read already showed can arrive again. timeoutMs 0 answers off
-    a single sample: use it right before sending a reply, and rewrite the reply if the answer is
-    not empty - a single sample cannot tell a clock from an answer and hands back both.
-    The wait ends once new text has held still; text that keeps changing never ends it and never
-    reaches the answer, while a reply still being written ends it once it stops growing.
-    withinRef or withinSelector watches one element only, in both ways: a row in one list when the
-    same selector matches elsewhere, or keeping a clock elsewhere on the page from ending a text
-    wait. The watched element is outlined on screen.
+    Use it after an action that triggers loading, not to retry a failed click. Matched inside
+    same-origin frames and shadow roots too.
+    Without "selector": wait until the page's text changes and return only the new text, to
+    follow a chat, feed or job in one round trip.
+    Each call picks up where the last stopped; read-page does not move that point, so a line a
+    read already showed can arrive again. timeoutMs 0 returns at once with what arrived since the
+    last call: use it right before sending a reply, and rewrite the reply if anything came back;
+    a ticking clock can come back too.
+    The wait ends once new text has held still; text that keeps changing is left out.
+    withinRef or withinSelector limits either wait to one element, so a clock elsewhere on the
+    page cannot end a text wait. The element is outlined on screen.
   `,
   { title: "Wait for a page", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   {
@@ -1386,7 +1361,7 @@ defineTool(
     selector: z
       .string()
       .optional()
-      .describe("CSS selector to watch; omit to wait for text to change"),
+      .describe("CSS selector to watch"),
     state: z
       .enum(["visible", "hidden", "attached", "detached"])
       .default("visible")
@@ -1400,7 +1375,7 @@ defineTool(
       .max(WAIT_TIMEOUT_MS.max)
       .optional()
       .describe(
-        `${WAIT_TIMEOUT_MS.selector} by default with a selector, ${WAIT_TIMEOUT_MS.text} without; 0 without a selector returns at once with whatever arrived since the last call`
+        `${WAIT_TIMEOUT_MS.selector} by default with a selector, ${WAIT_TIMEOUT_MS.text} without`
       ),
     settleMs: z
       .number()
@@ -1422,7 +1397,7 @@ defineTool(
       .int()
       .min(0)
       .default(0)
-      .describe("Which match of withinSelector to watch inside, zero based"),
+      .describe("Zero-based match of withinSelector"),
   },
   async ({
     tabId,
@@ -1505,7 +1480,7 @@ defineTool(
     }
 
     const lead = result.rewritten
-      ? `The text of ${where} changed after ${result.elapsedMs}ms, and ${result.removedChars} character(s) that were there before are gone, so what follows is the part that now differs rather than only what was added. `
+      ? `The text of ${where} changed after ${result.elapsedMs}ms and ${result.removedChars} character(s) were removed, so below is what now differs, not only what was added. `
       : `The text of ${where} changed after ${result.elapsedMs}ms. Only what arrived is below. `;
 
     return {
@@ -1526,12 +1501,10 @@ defineTool(
 defineTool(
   BATCH_TOOL_NAME,
   `
-    Run several browser tools in one call, in order, and get every answer back together. Use it
-    whenever two or more steps are known in advance. Each action is {tool, input}; the built-in
-    "wait" with {ms} pauses up to ${MAX_BATCH_WAIT_MS}ms between steps.
-    Actions stop at the first failure. A step cannot use a ref that an earlier step of the same
-    batch produced: read before the batch, and use the refs of a read taken inside it only in the
-    next call. A step without tabId works in the tab the latest open-browser-tab step opened.
+    Run several browser tools in order in one call. Use it whenever two or more steps are known
+    in advance. The built-in "wait" with {ms} pauses up to ${MAX_BATCH_WAIT_MS}ms between steps.
+    Actions stop at the first failure. A step cannot use a ref an earlier step of the batch
+    produced: read before the batch, and use refs of a read inside it only in the next call. A step without tabId works in the tab the latest open-browser-tab step opened.
   `,
   { title: "Run several actions", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   {
@@ -1542,7 +1515,7 @@ defineTool(
           input: z
             .record(z.string(), z.unknown())
             .default({})
-            .describe("The input that tool takes on its own"),
+            .describe("That tool's input"),
         })
       )
       .min(1)

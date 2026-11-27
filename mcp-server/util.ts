@@ -11,11 +11,10 @@ export function behindTabSummary(message: PageEvents): string | null {
     return null;
   }
   return (
-    `This tab is behind another tab in its window, so the page's animation frames, lazy ` +
-    `loading and CSS animations may pause or slow. If the page needs to animate or lazy-load ` +
-    `content while you work, open its URL with open-browser-tab newWindow: true if the user's ` +
-    `tab opening policy allows it; this creates ` +
-    `a new tab with new refs, and unsaved in-page state may be lost.`
+    `This tab is behind another tab, so animations and lazy loading may pause or slow. ` +
+    `If the page needs them, reopen its URL with open-browser-tab newWindow: true if the ` +
+    `user's tab opening policy allows it; the new tab has new refs and unsaved in-page ` +
+    `state may be lost.`
   );
 }
 

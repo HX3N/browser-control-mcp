@@ -919,7 +919,7 @@ ${SWEEP_EASE_SOURCE}
   } else if (horizontal) {
     detail = 'Scrolled ' + direction + ', now at ' + goalX + ' of ' + maxX + ' horizontally';
   } else {
-    detail = 'Scrolled ' + direction + ', now at ' + goalY + ' of ' + maxY + (goalY >= maxY ? ' (the bottom)' : '');
+    detail = 'Scrolled ' + direction;
   }
   return {
     target: box ? __bcmLabel(box) : label,
