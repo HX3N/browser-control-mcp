@@ -24,6 +24,7 @@ export class WebsocketClient {
   private connectionAttempts: number = 0;
   private messageCallback: ((data: ServerMessageRequest) => void) | null = null;
   private closeCallback: (() => void) | null = null;
+  private sessionsCallback: ((open: string[]) => void) | null = null;
   private lastConnectedAt: number | null = null;
   private nonce: string | null = null;
   private established = false;
@@ -159,7 +160,14 @@ export class WebsocketClient {
             return;
           }
         }
-        if (!this.established || this.messageCallback === null) {
+        if (!this.established) {
+          return;
+        }
+        if (frame.control === "sessions") {
+          this.sessionsCallback?.(frame.open);
+          return;
+        }
+        if (this.messageCallback === null) {
           return;
         }
         const messageSig = await getMessageSignature(
@@ -237,6 +245,10 @@ export class WebsocketClient {
 
   public addCloseListener(callback: () => void): void {
     this.closeCallback = callback;
+  }
+
+  public addSessionsListener(callback: (open: string[]) => void): void {
+    this.sessionsCallback = callback;
   }
 
   private startReconnectTimer(): void {

@@ -33,7 +33,7 @@ import {
   TEXT_SETTLE_MS,
   WAIT_TIMEOUT_MS,
 } from "@browser-control-mcp/common/limits";
-import { WebsocketClient } from "./client";
+import type { SessionChannel } from "./session-channel";
 import { t } from "./i18n";
 import {
   isCommandAllowed,
@@ -271,7 +271,7 @@ function elementTargetOf(target: ElementTarget): ElementTarget | undefined {
 }
 
 export class MessageHandler {
-  private client: WebsocketClient;
+  private client: SessionChannel;
   private claimedTabs: Map<number, ReturnType<typeof setTimeout>> = new Map();
   private openedTabs: Set<number> = new Set();
   private textBaselines: Map<number, Map<string, string>> = new Map();
@@ -334,7 +334,7 @@ export class MessageHandler {
     }
   };
 
-  constructor(client: WebsocketClient) {
+  constructor(client: SessionChannel) {
     this.client = client;
     browser.tabs.onRemoved.addListener(this.onTabRemoved);
     browser.webNavigation.onCommitted.addListener(this.onNavigationCommitted);

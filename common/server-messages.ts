@@ -261,7 +261,12 @@ export type ServerMessage =
   | SelectOptionServerMessage
   | WaitForPageServerMessage;
 
-export type ServerMessageRequest = ServerMessage & { correlationId: string };
+// One connection carries every session, so a request names the one it came from. A server that
+// serves a single session leaves it out.
+export type ServerMessageRequest = ServerMessage & {
+  correlationId: string;
+  sessionId?: string;
+};
 
 export interface ConnectionWelcome {
   control: "welcome";
@@ -273,4 +278,10 @@ export interface ConnectionPong {
   control: "pong";
 }
 
-export type ServerControlFrame = ConnectionWelcome | ConnectionPong;
+// Every session reachable through this connection, sent after the welcome and on each change.
+export interface ConnectionSessions {
+  control: "sessions";
+  open: string[];
+}
+
+export type ServerControlFrame = ConnectionWelcome | ConnectionPong | ConnectionSessions;

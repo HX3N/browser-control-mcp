@@ -1,6 +1,7 @@
 import { WebsocketClient } from "./client";
 import { MessageHandler } from "./message-handler";
 import type { PageEventError } from "./message-handler";
+import { SessionRegistry } from "./session-channel";
 import type { ExtensionConfig } from "./extension-config";
 import {
   COMMAND_TO_TOOL_ID,
@@ -87,10 +88,10 @@ interface ConnectionSlot {
   port: number;
   role: "fixed" | "spare";
   client: WebsocketClient;
-  handler: MessageHandler;
 }
 
 const slots: ConnectionSlot[] = [];
+const sessions = new SessionRegistry((channel) => new MessageHandler(channel));
 
 let activeSecret = "";
 
@@ -114,8 +115,8 @@ function overlayLookOf(config: ExtensionConfig | undefined): string {
 }
 
 async function refreshOverlays(): Promise<void> {
-  for (const slot of slots) {
-    await slot.handler.refreshOverlays();
+  for (const handler of sessions.handlers()) {
+    await handler.refreshOverlays();
   }
 }
 
@@ -127,8 +128,8 @@ browser.storage.onChanged.addListener((changes, area) => {
   const after = changes.config.newValue as ExtensionConfig;
   setNetworkLogEnabled(isToolEnabledIn(after, NETWORK_TOOL_ID));
   if (after.outlineBoxDepth !== before?.outlineBoxDepth) {
-    for (const slot of slots) {
-      slot.handler.redrawOutlines().catch((error) => {
+    for (const handler of sessions.handlers()) {
+      handler.redrawOutlines().catch((error) => {
         console.error("Could not redraw the page regions:", error);
       });
     }
@@ -145,27 +146,27 @@ browser.storage.onChanged.addListener((changes, area) => {
 
 function openSlot(port: number, role: ConnectionSlot["role"], secret: string) {
   const wsClient = new WebsocketClient(port, secret);
-  const messageHandler = new MessageHandler(wsClient);
 
-  slots.push({ port, role, client: wsClient, handler: messageHandler });
+  slots.push({ port, role, client: wsClient });
   wsClient.connect();
 
   wsClient.addCloseListener(() => {
-    messageHandler.releaseAllTabs().catch((error) => {
-      console.error("Failed to release tabs after the session ended:", error);
-    });
+    sessions.connectionClosed(wsClient);
     void syncSlotsFromConfig(secret);
   });
 
+  wsClient.addSessionsListener((open) => sessions.sync(wsClient, open));
+
   wsClient.addMessageListener(async (message) => {
     console.log("Message from server:", message);
+    const { channel, handler } = sessions.forCommand(wsClient, message);
 
     try {
-      await messageHandler.handleDecodedMessage(message);
+      await handler.handleDecodedMessage(message);
     } catch (error) {
       console.error("Error handling message:", error);
       if (error instanceof Error) {
-        await wsClient.sendErrorToServer(
+        await channel.sendErrorToServer(
           message.correlationId,
           error.message,
           error as PageEventError
@@ -197,8 +198,11 @@ function syncSlots(
     // A port switched off in the popup is dropped even while a session holds it: that is the
     // point of the button.
     if (isRetired || isDisabled(slot.port)) {
+      // Before disconnect(), whose close listener would give these sessions the grace period.
+      if (isDisabled(slot.port)) {
+        sessions.endSessionsOf(slot.client);
+      }
       slot.client.disconnect();
-      slot.handler.dispose();
       slots.splice(slots.indexOf(slot), 1);
     }
   }
@@ -293,15 +297,8 @@ async function buildStatus(): Promise<PopupStatus> {
   const container = await getContainerChoice();
   const disabledPorts = await getDisabledPorts();
   const ports = await getPorts();
-  const highestConnected = Math.max(
-    ...ports,
-    ...slots.filter((slot) => slot.client.isConnected()).map((slot) => slot.port)
-  );
   const shown = slots.filter(
-    (slot) =>
-      slot.role === "fixed" ||
-      slot.client.isConnected() ||
-      slot.port === highestConnected + 1
+    (slot) => slot.role === "fixed" || slot.client.isConnected()
   );
   const live = shown.map((slot) => ({
     port: slot.port,
@@ -309,6 +306,7 @@ async function buildStatus(): Promise<PopupStatus> {
     connected: slot.client.isConnected(),
     disabled: false,
     lastConnectedAt: slot.client.getLastConnectedAt(),
+    sessions: sessions.countOf(slot.client),
   }));
   // A switched-off port has no slot behind it, so the popup would lose the row it needs to
   // switch it back on.
@@ -320,10 +318,14 @@ async function buildStatus(): Promise<PopupStatus> {
       connected: false,
       disabled: true,
       lastConnectedAt: null,
+      sessions: 0,
     }));
 
   return {
     connections: [...live, ...off].sort((a, b) => a.port - b.port),
+    sessionCount: live
+      .filter((connection) => connection.connected)
+      .reduce((count, connection) => count + connection.sessions, 0),
     basePort: ports[0] ?? null,
     permissionMode: await getPermissionMode(),
     toolSettings: await getAllToolSettings(),

@@ -1,5 +1,6 @@
 import { MessageHandler } from "../message-handler";
 import { WebsocketClient } from "../client";
+import { SessionChannel } from "../session-channel";
 import { ExtensionConfig } from "../extension-config";
 import {
   listDetachedFrames,
@@ -132,7 +133,7 @@ describe("frame routing", () => {
       8080,
       "test-secret"
     ) as jest.Mocked<WebsocketClient>;
-    messageHandler = new MessageHandler(mockClient);
+    messageHandler = new MessageHandler(new SessionChannel(mockClient));
 
     const config: ExtensionConfig = {
       secret: "test-secret",

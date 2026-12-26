@@ -15,6 +15,7 @@ export interface ConnectionStatus {
   connected: boolean;
   disabled: boolean;
   lastConnectedAt: number | null;
+  sessions: number;
 }
 
 export interface ActiveTabStatus {
@@ -31,6 +32,7 @@ export interface ActiveTabStatus {
 
 export interface PopupStatus {
   connections: ConnectionStatus[];
+  sessionCount: number;
   basePort: number | null;
   permissionMode: PermissionMode;
   urlScope: UrlScope;

@@ -446,11 +446,8 @@
     "popupConnPort": {
         "message": "Port $1"
     },
-    "popupConnConnected": {
-        "message": "Connected"
-    },
-    "popupConnWaitingSpare": {
-        "message": "Waiting for a new session"
+    "popupConnSessions": {
+        "message": "$1 session(s) connected"
     },
     "popupConnDisconnected": {
         "message": "Not connected"

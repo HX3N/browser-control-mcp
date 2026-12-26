@@ -1,5 +1,6 @@
 import { MessageHandler } from "../message-handler";
 import { WebsocketClient } from "../client";
+import { SessionChannel } from "../session-channel";
 import type { ServerMessageRequest } from "@browser-control-mcp/common";
 import { ExtensionConfig } from "../extension-config";
 import {
@@ -95,7 +96,7 @@ function setup(title: string): {
   });
   (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
   grantTabAuthorization(TAB_ID, "https://example.com");
-  return { messageHandler: new MessageHandler(mockClient), mockClient };
+  return { messageHandler: new MessageHandler(new SessionChannel(mockClient)), mockClient };
 }
 
 function teardown(): void {

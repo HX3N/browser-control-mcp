@@ -1,5 +1,6 @@
 import { MessageHandler } from "../message-handler";
 import { WebsocketClient } from "../client";
+import { SessionChannel } from "../session-channel";
 import type { ServerMessageRequest } from "@browser-control-mcp/common";
 import { DEFAULT_OVERLAY_COLORS, ExtensionConfig } from "../extension-config";
 import { grantTabAuthorization, revokeTabAuthorization } from "../tab-authorization";
@@ -95,7 +96,7 @@ describe("page helper library", () => {
     beforeEach(() => {
       jest.clearAllMocks();
       const client = new WebsocketClient(8080, "test-secret") as jest.Mocked<WebsocketClient>;
-      messageHandler = new MessageHandler(client);
+      messageHandler = new MessageHandler(new SessionChannel(client));
       (browser.storage.local.get as jest.Mock).mockResolvedValue({ config });
       (browser.tabs.get as jest.Mock).mockResolvedValue({ id: TAB_ID, url: "https://example.com", windowId: 1 });
       (browser.permissions.contains as jest.Mock).mockResolvedValue(true);

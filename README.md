@@ -53,7 +53,7 @@ addressed by a `ref` from a page read or by a CSS selector.
 
 `Alt+Shift+B` or the toolbar icon.
 
-- **Connection** — connected servers per port, each switchable
+- **Connection** — connected sessions per port, each port switchable
 - **Permission** — access scope and its site list; `+ Current tab` adds the tab in front
 - **Browser permissions** — opening, closing and listing tabs, browsing history, window size
 - **Interaction permissions** — one switch per capability, hidden-content reads, background work
@@ -173,11 +173,13 @@ codex mcp add browser-control \
   -- node /path/to/repo/mcp-server/dist/server.js
 ```
 
-Several sessions can run at once: each server takes the next free port of the 16 from its base
-port (8089 by default), and the extension tries its configured port and the 15 above it, so a
-port held by another session never hides a later one. The extension keeps a server only after it
-answers a hello signed with the same secret key, and drops one that stops answering pings. A
-server releases its port when its client closes the pipe or exits.
+Any number of sessions can run at once over one port, 8089 by default. The first server to start
+takes the port and relays for the others, and commands of different sessions run side by side. When
+that server exits, a remaining one takes the port over and the extension reconnects within a few
+seconds; a session keeps the tabs it opened. If another program holds the port, the servers use the
+next free one of the 15 above it, which the extension tries as well. The extension keeps a server
+only after it answers a greeting signed with the same secret key, and drops one that stops answering
+pings.
 
 A command waits up to 10 seconds for the extension to connect. When the connection drops before
 the extension answers, the command fails at once and says it may already have run; the extension

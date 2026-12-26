@@ -446,11 +446,8 @@
     "popupConnPort": {
         "message": "포트 $1"
     },
-    "popupConnConnected": {
-        "message": "연결됨"
-    },
-    "popupConnWaitingSpare": {
-        "message": "새 세션 대기"
+    "popupConnSessions": {
+        "message": "세션 $1개 연결됨"
     },
     "popupConnDisconnected": {
         "message": "연결 안 됨"

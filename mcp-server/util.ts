@@ -1,5 +1,7 @@
 import * as net from 'net';
 
+const PORT_CHECK_TIMEOUT_MS = 250;
+
 export interface PageEvents {
   dialogs?: string[];
   consoleMessages?: string[];
@@ -59,30 +61,22 @@ export function withPageEvents(text: string, seen: PageEvents): string {
     .join("\n\n");
 }
 
-export function isPortInUse(port: number) {
-    return new Promise((resolve) => {
-      const server = net.createServer();
-      
-      server.once('error', (err: NodeJS.ErrnoException) => {
-        // If the error is because the port is already in use
-        if (err.code === 'EADDRINUSE') {
-          resolve(true);
-        } else {
-          // Some other error occurred
-          console.error('Error checking port:', err);
-          resolve(false);
-        }
-      });
-      
-      server.once('listening', () => {
-        // If we get here, the port is free
-        // Close the server and resolve with false (port not in use)
-        server.close(() => {
-          resolve(false);
-        });
-      });
-      
-      // Try to listen on the port (bind to localhost)
-      server.listen(port, 'localhost');
-    });
-  }
+// Checked by connecting, never by binding: even a short bind takes the port from a session
+// that is claiming it. Windows needs seconds to refuse a closed port, hence the timeout.
+export async function isPortInUse(port: number) {
+  const answers = ["127.0.0.1", "::1"].map(
+    (host) =>
+      new Promise<boolean>((resolve) => {
+        const socket = net.connect({ port, host });
+        const settle = (inUse: boolean) => {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve(inUse);
+        };
+        const timer = setTimeout(settle, PORT_CHECK_TIMEOUT_MS, false);
+        socket.once("connect", () => settle(true));
+        socket.once("error", () => settle(false));
+      })
+  );
+  return (await Promise.all(answers)).includes(true);
+}

@@ -226,6 +226,34 @@ describe("connection handshake", () => {
     client.disconnect();
   });
 
+  it("ignores a sessions frame that arrives before the welcome", async () => {
+    const client = new WebsocketClient(8089, SECRET);
+    const listed = jest.fn();
+    client.addSessionsListener(listed);
+    client.connect();
+    await until(() => FakeSocket.all.length > 0);
+    const socket = FakeSocket.all[0];
+    socket.open();
+    await until(() => socket.sent.length > 0);
+    socket.receive({ control: "sessions", open: ["s1"] });
+    await settle();
+
+    expect(listed).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it("passes the sessions frame on after the welcome", async () => {
+    const client = new WebsocketClient(8089, SECRET);
+    const listed = jest.fn();
+    client.addSessionsListener(listed);
+    const { socket } = await openAndGreet(client);
+    socket.receive({ control: "sessions", open: ["s1", "s2"] });
+    await until(() => listed.mock.calls.length > 0);
+
+    expect(listed).toHaveBeenCalledWith(["s1", "s2"]);
+    client.disconnect();
+  });
+
   it("gives up on a server that never welcomes and dials again", async () => {
     const client = new WebsocketClient(8089, SECRET);
     client.connect();

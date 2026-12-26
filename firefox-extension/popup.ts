@@ -180,7 +180,7 @@ const SITE_LIST_SAVE_DELAY_MS = 900;
 
 function connectionsKey(status: PopupStatus): string {
   return status.connections
-    .map((c) => `${c.port}|${c.role}|${c.connected}|${c.disabled}`)
+    .map((c) => `${c.port}|${c.role}|${c.connected}|${c.disabled}|${c.sessions}`)
     .join(",");
 }
 let siteListSaveTimer: number | undefined;
@@ -243,21 +243,15 @@ function paintConnectionRow(
 ): void {
   entry.disabled = connection.disabled;
 
-  // A spare that has not connected yet is a probe for the next session, not a failure.
-  const isWaitingSpare =
-    connection.role === "spare" && !connection.connected && !connection.disabled;
-
   entry.dot.className = connection.connected
     ? "dot is-on"
-    : isWaitingSpare || connection.disabled
+    : connection.disabled
     ? "dot is-idle"
     : "dot";
   entry.state.textContent = connection.disabled
     ? t("popupConnOff")
     : connection.connected
-    ? t("popupConnConnected")
-    : isWaitingSpare
-    ? t("popupConnWaitingSpare")
+    ? t("popupConnSessions", String(connection.sessions))
     : t("popupConnDisconnected");
   entry.toggle.textContent = connection.disabled
     ? t("popupConnTurnOn")
@@ -301,15 +295,17 @@ function renderConnections(status: PopupStatus): void {
     }
   }
 
-  const connected = status.connections.filter((c) => c.connected).length;
   if (status.connections.every((c) => c.disabled)) {
     statusSummary.textContent = t("popupSummaryAllOff");
-  } else if (connected === 0) {
+  } else if (status.sessionCount === 0) {
     statusSummary.textContent = t("popupSummaryWaiting");
-  } else if (connected === 1) {
+  } else if (status.sessionCount === 1) {
     statusSummary.textContent = t("popupSummaryConnected");
   } else {
-    statusSummary.textContent = t("popupSummarySessions", String(connected));
+    statusSummary.textContent = t(
+      "popupSummarySessions",
+      String(status.sessionCount)
+    );
   }
 }
 

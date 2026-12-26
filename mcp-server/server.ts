@@ -1600,8 +1600,8 @@ mcpServer.connect(transport).catch((err) => {
   process.exit(1);
 });
 
-function shutdown() {
-  browserApi.close();
+async function shutdown() {
+  await browserApi.close();
   mcpServer.close();
   process.exit(0);
 }

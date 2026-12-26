@@ -1,5 +1,6 @@
 import { MessageHandler } from "../message-handler";
 import { WebsocketClient } from "../client";
+import { SessionChannel } from "../session-channel";
 
 jest.mock("../client", () => ({
   WebsocketClient: jest.fn().mockImplementation(() => ({
@@ -32,7 +33,9 @@ describe("attended tab with commands in flight on several tabs", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (browser.tabs.executeScript as jest.Mock).mockResolvedValue([undefined]);
-    handler = new MessageHandler(new WebsocketClient(8089, "secret"));
+    handler = new MessageHandler(
+      new SessionChannel(new WebsocketClient(8089, "secret"))
+    );
   });
 
   it("rests the tab it leaves when nothing runs there", async () => {

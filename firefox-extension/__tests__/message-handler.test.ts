@@ -1,5 +1,6 @@
 import { MessageHandler } from "../message-handler";
 import { WebsocketClient } from "../client";
+import { SessionChannel } from "../session-channel";
 import type { ServerMessageRequest } from "@browser-control-mcp/common";
 import { ExtensionConfig } from "../extension-config";
 import { grantTabAuthorization, revokeTabAuthorization } from "../tab-authorization";
@@ -39,7 +40,7 @@ describe("MessageHandler", () => {
       8080,
       "test-secret"
     ) as jest.Mocked<WebsocketClient>;
-    messageHandler = new MessageHandler(mockClient);
+    messageHandler = new MessageHandler(new SessionChannel(mockClient));
 
     // Mock browser.storage.local.get to return default config
     defaultConfig = {

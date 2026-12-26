@@ -1,4 +1,3 @@
-import WebSocket from "ws";
 import type {
   OriginGuarded,
   ExtensionMessage,
@@ -26,12 +25,10 @@ import type {
   ScreenshotExtensionMessage,
   TabNavigatedExtensionMessage,
   OpenedTabIdExtensionMessage,
-  ConnectionHello,
-  ServerControlFrame,
 } from "@browser-control-mcp/common";
-import { isPortInUse, withPageEvents } from "./util";
-import { IMAGE_LIMIT_MB_RANGE, PORT_SCAN_RANGE } from "./limits";
-import * as crypto from "crypto";
+import { withPageEvents } from "./util";
+import { createSignature, SessionHub } from "./session-hub";
+import { randomUUID } from "crypto";
 
 const WS_DEFAULT_PORT = 8089;
 const EXTENSION_RESPONSE_TIMEOUT_MS = 5000;
@@ -51,38 +48,16 @@ const INTERACTION_RESPONSE_TIMEOUT_MS = 15000;
 const NAVIGATION_RESPONSE_TIMEOUT_MS = 20000;
 const WAIT_RESPONSE_GRACE_MS = 5000;
 const CONNECTION_WAIT_MS = 10000;
-// The largest file the popup lets an image read carry, as base64, plus room for the frame
-// around it. ws would otherwise cut the socket at its own 100MiB default.
-const MAX_FRAME_BYTES = Math.ceil((IMAGE_LIMIT_MB_RANGE.max * 1024 * 1024 * 4) / 3) + 1024 * 1024;
-
-function listen(host: string, port: number): Promise<WebSocket.Server> {
-  return new Promise((resolve, reject) => {
-    const server = new WebSocket.Server({ host, port, maxPayload: MAX_FRAME_BYTES });
-    const onError = (error: Error) => {
-      server.off("listening", onListening);
-      reject(error);
-    };
-    const onListening = () => {
-      server.off("error", onError);
-      resolve(server);
-    };
-    server.once("error", onError);
-    server.once("listening", onListening);
-  });
-}
-
 interface ExtensionRequestResolver<T extends ExtensionMessage["resource"]> {
   resource: T;
   resolve: (value: Extract<ExtensionMessage, { resource: T }>) => void;
   reject: (reason?: string) => void;
-  connection: WebSocket;
 }
 
 export class BrowserAPI {
-  private ws: WebSocket | null = null;
-  private wsServers: WebSocket.Server[] = [];
+  private hub!: SessionHub;
   private sharedSecret: string | null = null;
-  private boundPort: number | null = null;
+  private readonly sessionId = randomUUID();
 
   // Map to persist the request to the extension. It maps the request correlationId
   // to a resolver, fulfulling a promise created when sending a message to the extension.
@@ -90,7 +65,6 @@ export class BrowserAPI {
     string,
     ExtensionRequestResolver<ExtensionMessage["resource"]>
   > = new Map();
-  private sentOn: Map<string, WebSocket> = new Map();
   private connectionWaiters: Set<() => void> = new Set();
 
   async init() {
@@ -101,75 +75,17 @@ export class BrowserAPI {
       );
     }
     this.sharedSecret = secret;
+    this.hub = new SessionHub({
+      secret,
+      basePort: port,
+      sessionId: this.sessionId,
+      onFrame: (text) => this.handleExtensionFrame(text),
+      onExtension: (connected) =>
+        connected ? this.wakeConnectionWaiters() : this.rejectPendingRequests(),
+    });
 
-    // Bind explicitly to both loopback addresses so Firefox connects regardless of how
-    // it resolves "localhost". On Linux, getaddrinfo("localhost") often returns ::1
-    // before 127.0.0.1; binding only to "localhost" then yields an IPv6-only listener
-    // and IPv4 connect attempts get refused. Listening on 127.0.0.1 *and* ::1 keeps
-    // the server loopback-only (unlike "::"/"0.0.0.0", which would expose external
-    // interfaces), while accepting both IPv4 and IPv6 clients.
-    const hosts = ["127.0.0.1", "::1"];
-
-    // Every concurrent client session starts its own copy of this server, so a taken base
-    // port is the normal case rather than a misconfiguration. Exiting here would be wrong.
-    const claimed = await this.claimPort(port, hosts);
-    if (!claimed) {
-      throw new Error(
-        `No free port for the extension connection between ${port} and ${
-          port + PORT_SCAN_RANGE - 1
-        }. Close some sessions, or set EXTENSION_PORT to another base port.`
-      );
-    }
-
-    const { port: boundPort, servers } = claimed;
-    this.boundPort = boundPort;
-
-    for (const wsServer of servers) {
-      console.error(`WebSocket server listening on port ${boundPort}`);
-      wsServer.on("connection", async (connection) => {
-        console.error("WebSocket connection opened on port", boundPort);
-
-        let greeted = false;
-        connection.on("close", () => this.dropConnection(connection));
-        connection.on("message", (message) => {
-          // Anything thrown here escapes into the socket's own data handler and takes the
-          // connection down, which surfaces on the next command as a dropped extension.
-          try {
-            const decoded = JSON.parse(message.toString());
-            if (decoded.control === "hello") {
-              greeted = this.answerHello(connection, decoded);
-              return;
-            }
-            if (!greeted) {
-              return;
-            }
-            if (decoded.control === "ping") {
-              this.sendControl(connection, { control: "pong" });
-              return;
-            }
-            if (isErrorMessage(decoded)) {
-              this.handleExtensionError(decoded);
-              return;
-            }
-            const signature = this.createSignature(
-              JSON.stringify(decoded.payload)
-            );
-            if (signature !== decoded.signature) {
-              console.error("Invalid message signature");
-              return;
-            }
-            this.handleDecodedExtensionMessage(decoded.payload);
-          } catch (error) {
-            console.error("Failed to handle a message from the extension:", error);
-          }
-        });
-      });
-      wsServer.on("error", (error) => {
-        console.error(`WebSocket server error on port ${boundPort}:`, error);
-      });
-
-      this.wsServers.push(wsServer);
-    }
+    // A full port range is no reason to exit: the next tool call scans again.
+    await this.hub.join().catch((error) => console.error((error as Error).message));
   }
 
   async uploadChunk(
@@ -192,50 +108,12 @@ export class BrowserAPI {
     );
   }
 
-  // Two sessions can see the same port as free at the same moment, so a successful bind is
-  // the only reliable claim. Every host has to bind the same port or the pair is unusable.
-  private async claimPort(
-    basePort: number,
-    hosts: string[]
-  ): Promise<{ port: number; servers: WebSocket.Server[] } | null> {
-    for (let offset = 0; offset < PORT_SCAN_RANGE; offset++) {
-      const candidate = basePort + offset;
-      if (await isPortInUse(candidate)) {
-        continue;
-      }
-
-      const servers: WebSocket.Server[] = [];
-      let failed = false;
-      for (const host of hosts) {
-        try {
-          servers.push(await listen(host, candidate));
-        } catch (error) {
-          failed = true;
-          break;
-        }
-      }
-
-      if (failed) {
-        for (const server of servers) {
-          server.close();
-        }
-        continue;
-      }
-
-      return { port: candidate, servers };
-    }
-    return null;
-  }
-
-  close() {
-    for (const wsServer of this.wsServers) {
-      wsServer.close();
-    }
-    this.wsServers = [];
+  async close() {
+    await this.hub?.close();
   }
 
   getSelectedPort() {
-    return this.boundPort ?? undefined;
+    return this.hub?.port;
   }
 
   async openTab(
@@ -662,52 +540,19 @@ export class BrowserAPI {
     if (!this.sharedSecret) {
       throw new Error("Shared secret not initialized");
     }
-    const hmac = crypto.createHmac("sha256", this.sharedSecret);
-    hmac.update(payload);
-    return hmac.digest("hex");
+    return createSignature(this.sharedSecret, payload);
   }
 
-  private answerHello(connection: WebSocket, hello: ConnectionHello): boolean {
-    if (
-      typeof hello.nonce !== "string" ||
-      hello.signature !== this.createSignature(`hello:${hello.nonce}`)
-    ) {
-      console.error("Rejected an extension connection signed with another secret key");
-      connection.close();
-      return false;
-    }
-    this.sendControl(connection, {
-      control: "welcome",
-      nonce: hello.nonce,
-      signature: this.createSignature(`welcome:${hello.nonce}`),
-    });
-    this.adoptConnection(connection);
-    console.error("Extension connected on port", this.boundPort);
-    return true;
-  }
-
-  private sendControl(connection: WebSocket, frame: ServerControlFrame) {
-    if (connection.readyState === WebSocket.OPEN) {
-      connection.send(JSON.stringify(frame));
-    }
-  }
-
-  private adoptConnection(connection: WebSocket) {
-    this.ws = connection;
+  private wakeConnectionWaiters() {
     for (const wake of this.connectionWaiters) {
       wake();
     }
   }
 
-  private dropConnection(connection: WebSocket) {
-    if (this.ws === connection) {
-      this.ws = null;
-    }
-    for (const [correlationId, request] of [...this.extensionRequestMap]) {
-      if (request.connection !== connection) {
-        continue;
-      }
-      this.extensionRequestMap.delete(correlationId);
+  private rejectPendingRequests() {
+    const pending = [...this.extensionRequestMap.values()];
+    this.extensionRequestMap.clear();
+    for (const request of pending) {
       request.reject(
         "The connection to the Firefox extension dropped before it answered. The command " +
           "may already have run: read the page before repeating anything that changes it. " +
@@ -716,12 +561,9 @@ export class BrowserAPI {
     }
   }
 
-  private isOpen(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
-  }
-
-  private async openConnection(): Promise<WebSocket> {
-    if (!this.isOpen()) {
+  private async openConnection(): Promise<void> {
+    await this.hub.join();
+    if (!this.hub.connected) {
       await new Promise<void>((resolve) => {
         const wake = () => {
           clearTimeout(timer);
@@ -732,10 +574,10 @@ export class BrowserAPI {
         this.connectionWaiters.add(wake);
       });
     }
-    if (!this.ws || !this.isOpen()) {
+    if (!this.hub.connected) {
       throw new Error(
         `The Firefox extension is not connected to this MCP server (port ${
-          this.boundPort ?? "not bound yet"
+          this.hub.port ?? "not bound yet"
         }); waited ${CONNECTION_WAIT_MS / 1000} s. The extension reconnects on its own ` +
           "every few seconds, so call the tool again shortly. If this keeps failing, check " +
           "that the extension is installed and enabled, that it and this server come from " +
@@ -743,14 +585,13 @@ export class BrowserAPI {
           "registered with."
       );
     }
-    return this.ws;
   }
 
   private async sendMessageToExtension(message: ServerMessage): Promise<string> {
-    const ws = await this.openConnection();
+    await this.openConnection();
 
     const correlationId = Math.random().toString(36).substring(2);
-    const req: ServerMessageRequest = { ...message, correlationId };
+    const req: ServerMessageRequest = { ...message, correlationId, sessionId: this.sessionId };
     const payload = JSON.stringify(req);
     const signature = this.createSignature(payload);
     const signedMessage = {
@@ -759,10 +600,23 @@ export class BrowserAPI {
     };
 
     // Send the signed message to the extension
-    ws.send(JSON.stringify(signedMessage));
-    this.sentOn.set(correlationId, ws);
+    this.hub.send(correlationId, JSON.stringify(signedMessage));
 
     return correlationId;
+  }
+
+  private handleExtensionFrame(text: string) {
+    const decoded = JSON.parse(text);
+    if (isErrorMessage(decoded)) {
+      this.handleExtensionError(decoded);
+      return;
+    }
+    const signature = this.createSignature(JSON.stringify(decoded.payload));
+    if (signature !== decoded.signature) {
+      console.error("Invalid message signature");
+      return;
+    }
+    this.handleDecodedExtensionMessage(decoded.payload);
   }
 
   private handleDecodedExtensionMessage(decoded: ExtensionMessage) {
@@ -798,18 +652,21 @@ export class BrowserAPI {
   ): Promise<Extract<ExtensionMessage, { resource: T }>> {
     return new Promise<Extract<ExtensionMessage, { resource: T }>>(
       (resolve, reject) => {
-        const connection = this.sentOn.get(correlationId)!;
-        this.sentOn.delete(correlationId);
-        this.extensionRequestMap.set(correlationId, {
-          resolve: resolve as (value: ExtensionMessage) => void,
-          resource,
-          reject,
-          connection,
-        });
-        setTimeout(() => {
+        const timer = setTimeout(() => {
           this.extensionRequestMap.delete(correlationId);
           reject("Timed out waiting for response");
         }, timeoutMs);
+        this.extensionRequestMap.set(correlationId, {
+          resolve: (value: ExtensionMessage) => {
+            clearTimeout(timer);
+            resolve(value as Extract<ExtensionMessage, { resource: T }>);
+          },
+          resource,
+          reject: (reason) => {
+            clearTimeout(timer);
+            reject(reason);
+          },
+        });
       }
     );
   }
