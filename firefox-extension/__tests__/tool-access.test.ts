@@ -63,19 +63,13 @@ describe("hasAllUrlsPermission", () => {
     (browser.permissions.contains as jest.Mock).mockReset();
   });
 
-  it("asks for the literal permission captureVisibleTab requires", async () => {
-    (browser.permissions.contains as jest.Mock).mockResolvedValue(true);
+  it.each([true, false])("asks for the literal permission captureVisibleTab requires and reports %s", async (granted) => {
+    (browser.permissions.contains as jest.Mock).mockResolvedValue(granted);
 
-    await expect(hasAllUrlsPermission()).resolves.toBe(true);
+    await expect(hasAllUrlsPermission()).resolves.toBe(granted);
     expect(browser.permissions.contains).toHaveBeenCalledWith({
       origins: ["<all_urls>"],
     });
-  });
-
-  it("reports false when the permission is missing", async () => {
-    (browser.permissions.contains as jest.Mock).mockResolvedValue(false);
-
-    await expect(hasAllUrlsPermission()).resolves.toBe(false);
   });
 });
 

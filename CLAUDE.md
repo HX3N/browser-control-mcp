@@ -9,21 +9,18 @@ interaction, a permission model, and an on-page overlay.
 npm install                            # npm, not pnpm: package-lock.json is committed
 npm run build                          # nx: tsc (mcp-server), esbuild (firefox-extension)
 npm run package                        # build + web-ext build → firefox-extension/web-ext-artifacts/*.zip
-cd firefox-extension && npm test       # jest, extension only
-cd mcp-server && npm start
+cd firefox-extension && npm test       # jest: the extension and parts of the server
 ```
 
 ## Structure
 
 `mcp-server` (MCP over stdio, WebSocket to the extension) · `firefox-extension` (MV2, runs every
-action) · `common` (shared message types and limits). Frames are HMAC-signed. Every session has a
-server process of its own, and all of them share one port: the first to bind it is the hub, the
-rest join it as peers. The extension probes a 16-port range and keeps a server only once it answers
-a signed hello.
+action) · `common` (shared message types and limits). The handshake, requests and answers are
+HMAC-signed; error answers and control frames are not. Each session runs a server process of its
+own, and all share one port of a 16-port range: the first to bind it is the hub, the rest its peers.
 
 | File | Role |
 | --- | --- |
-| `common/server-messages.ts`, `common/extension-messages.ts` | Command and response types |
 | `common/limits.ts`, `mcp-server/limits.ts` | Limits both sides apply, and the server's copy of them |
 | `mcp-server/server.ts`, `mcp-server/browser-api.ts` | Tool definitions, round trip |
 | `mcp-server/session-hub.ts` | Port discovery, hub and peer roles, routing between sessions, handover |
@@ -37,7 +34,7 @@ a signed hello.
 | `firefox-extension/frames.ts` | A tab's frames, and which of them the top document cannot walk into |
 | `firefox-extension/page-snapshot.ts` | Snapshot that stamps `data-bcm-ref` |
 | `firefox-extension/interaction-scripts.ts` | Click, type, key, scroll, select, execute, wait |
-| `firefox-extension/overlay-runtime.ts` | The overlay, a real function whose `toString()` is injected |
+| `firefox-extension/overlay-runtime.ts` | The overlay itself |
 | `firefox-extension/highlight-overlay.ts` | Overlay install and the builders that drive it |
 | `firefox-extension/dialog-guard.ts`, `page-events.ts` | Dialog/console guard and its per-tab reports |
 | `firefox-extension/popup.*`, `popup-messages.ts`, `options.*` | Popup, its contract, options page |
@@ -46,7 +43,8 @@ a signed hello.
 
 **Permissions**
 - Two gates in `message-handler.ts`: tool switches (`COMMAND_TO_TOOL_ID`, `isCommandAllowed`,
-  `DISABLED_BY_DEFAULT_TOOL_IDS`) and permission mode (`ensureTabAccess` on `PAGE_ACCESS_COMMANDS`).
+  `DISABLED_BY_DEFAULT_TOOL_IDS`) and permission mode. No table applies the second: a handler that
+  touches a page calls `prepareTabAccess` or `ensureTabAccess` itself, and a new one must too.
 - A tool id is a storage key, not the MCP name; renaming a tool keeps its id.
 - `getConfig` fills `toolSettings` from defaults so popup and gate agree on a new tool; every
   switch lives in the popup, none in the options page.
@@ -57,17 +55,17 @@ a signed hello.
   object or array goes through `getConfig`.
 - `<all_urls>` is the literal required host permission (`captureVisibleTab` compares it verbatim).
   The browser is no backstop; defaults stay locked.
-- A tab this session opens follows `containerPolicy`: `auto` (default) takes the container
-  `open-browser-tab` names, else the front tab's; `inherit` always copies the front tab; `fixed`
-  pins `containerFixedId` (Zen gives a new tab the front tab's container when `tabs.create` names
-  none). Only `auto` lets the tool argument choose; the others say they ignored it. The popup lists
-  the containers seen on open tabs, so `contextualIdentities` is never asked for.
-- A tab this session opened stays its own until it closes or the session ends. The hold running out
-  (`holdReleaseMs`) drops only the claim and the overlay, so the tab is still listed as held and
-  its own window can still be resized.
-- The audit log lives under its own storage key (`auditLog`), not in `config`, and its writes are
-  chained: concurrent commands rewriting `config` whole would drop entries and overwrite settings.
-  The options page clears it through the background, so the clear joins that chain.
+- `containerPolicy` places a tab this session opens: `auto` (default) in the container
+  `open-browser-tab` names, else the front tab's; `inherit` in the front tab's; `fixed` in
+  `containerFixedId`. The last two say they ignored the argument. Zen itself uses the front tab's
+  container when `tabs.create` names none. The popup lists the containers seen on open tabs, so
+  `contextualIdentities` is never asked for.
+- A tab this session opened stays its own until it closes or the session ends. `holdReleaseMs`
+  running out drops only the claim and the overlay: the tab is still listed as held, its window
+  still resizable.
+- The audit log has its own storage key (`auditLog`) and chained writes: concurrent commands
+  rewriting `config` whole would drop entries and overwrite settings. The options page clears it
+  through the background, so the clear joins that chain.
 
 **Connection**
 - A command waits `CONNECTION_WAIT_MS` for the extension. A drop rejects every pending request at
@@ -95,9 +93,8 @@ a signed hello.
 - Port slots are synced when the popup changes ports and when a connection closes; nothing polls.
 
 **Limits**
-- A bound the server's schema and the extension both apply lives in `common/limits.ts`. The
-  server resolves `common` only at compile time, so `mcp-server/limits.ts` repeats it, and
-  `limits-mirror.test.ts` fails when the two differ: change both.
+- A bound both sides apply lives in `common/limits.ts` and again in `mcp-server/limits.ts`, since
+  the server resolves `common` only at compile time. Change both: `limits-mirror.test.ts` compares.
 
 **Pages and refs**
 - Every injection goes through `runScript`, never `browser.tabs.executeScript` directly: a frozen
@@ -125,20 +122,19 @@ a signed hello.
 - `expectedOrigin` is checked once, in `dispatch`: a command carrying it fails when the tab has
   left that origin, since refs taken before the move no longer describe the page.
 - Roots are walked with `__bcmRoots()`, never `document` alone. A frame that walk cannot enter is
-  injected into on its own (`executeScript({frameId})`, list from `frames.ts`). The frame decides
-  that by reaching for each ancestor's document, since a URL comparison misses sandboxed and
-  self-navigated frames. A frame its detached parent can walk into is left off the list, or it
-  would be read twice. `__bcmUnreachableFrames` names only what stayed out of reach.
+  injected into on its own (`executeScript({frameId})`, list from `frames.ts`). The frame finds that
+  out by reaching for each ancestor's document: URLs miss sandboxed and self-navigated frames. One
+  its detached parent can walk into is left off the list, or it would be read twice.
+  `__bcmUnreachableFrames` names only what stayed out of reach.
 - A ref carries its frame outside the extension (`f3e12` is `e12` in frame 3) and is split again in
   `routeFrames`, so the counter stays per document. A command acts in one document: two refs naming
   different frames are refused. A capture of an element in such a frame crops the frame element in
-  the outermost document that can be walked, since nothing in the top viewport places that
-  element's own box.
+  the outermost walkable document, since nothing in the top viewport places the element's own box.
 - Hidden elements are listed only with the popup switch on, marked hidden and untrusted: a read
-  keeps document order, finds and media lists put them last. A shown label
-  stands in for a hidden control only when clicking it operates the control (checkbox, radio,
-  file), even one its own `display:none` or `hidden` takes out, but not one an ancestor hides:
-  a text field parked off the page is a trap even when its label shows.
+  keeps document order, finds and media lists put them last. A shown label stands in for a hidden
+  control only when clicking it operates the control (checkbox, radio, file), even one its own
+  `display:none` or `hidden` takes out, but not one an ancestor hides: a text field parked off the
+  page is a trap even when its label shows.
 - Visibility is judged in one place, `injected-common.ts`: `__bcmVisible` for an element,
   `__bcmTextShown` for a text node. Both look through the ancestors (opacity, clip, zero-size
   overflow, skipped rendering, the frame's own element) and at the reachable area; a text also at
@@ -150,9 +146,9 @@ a signed hello.
   clamped text). A control's name may come from visually hidden text. Hidden text a read left out
   is reported by length only (`hiddenText`).
 - `__bcmSensitive` decides what is masked: `password`/`hidden` inputs and the `autocomplete`
-  tokens for passwords, one-time codes and card numbers. A masked field, checkbox and radio
-  included, reports length, never value, lends no own text to its name, and a masked `<select>`
-  lists no options.
+  tokens for passwords, one-time codes, and card number, expiry and CVC. A masked field, checkbox
+  and radio included, reports length, never value, lends no own text to its name, and a masked
+  `<select>` lists no options.
 - An unscoped read past the popup's outline thresholds returns an outline; `full: true` or
   `offset > 0` reads whole. Region refs number above `__bcmHighestRef()`. Of the controls only
   popup triggers become regions (`aria-haspopup`, or `aria-expanded` with `aria-controls` or
@@ -203,8 +199,8 @@ a signed hello.
   overlay timing. The easing exists twice on purpose (`sweep-ease.ts`, runtime `sweepEase`).
 - The lead (`leadMs`) is waited only when the overlay points at an element.
 - `execute-js` draws the panel twice: the script, re-indented by `format-script.ts`, before it
-  runs, and the result or the error after. A result lands only on a panel a script already
-  opened, and neither draw is awaited: the answer goes first, and a frozen page must still fail.
+  runs, and the result or the error after, only on a panel a script opened. The second draw is not
+  awaited: the answer goes first, and a frozen page must still fail.
 - Overlay failures are swallowed; they never break an interaction.
 
 **Dialogs**
@@ -220,9 +216,8 @@ a signed hello.
 ## Adding a tool
 
 `common/server-messages.ts` → `common/extension-messages.ts` → `extension-config.ts`
-(`COMMAND_TO_TOOL_ID`, `PAGE_ACCESS_COMMANDS`) → `message-handler.ts` → `mcp-server/browser-api.ts`
-→ `mcp-server/server.ts`. A numeric bound both sides apply goes in
-`common/limits.ts` and `mcp-server/limits.ts`.
+(`COMMAND_TO_TOOL_ID`) → `message-handler.ts` (the handler checks tab access itself) →
+`mcp-server/browser-api.ts` → `mcp-server/server.ts`.
 
 Injected scripts are strings in template literals: escape backslashes (`\\s`), embed values
 through `jsValue()`. When a builder gains an option no test executes, add a case to
@@ -230,9 +225,9 @@ through `jsValue()`. When a builder gains an option no test executes, add a case
 
 ## Language
 
-- UI strings: `_locales/{en,ko}/messages.json`, both files, `default_locale` en. Popup strings
-  are written in Korean first, in the style of the existing entries.
-- Docs: `README.md` (default) and `README.ko.md`.
+- UI strings: `_locales/{en,ko}/messages.json`, both files. Popup strings are written in Korean
+  first, in the style of the existing entries.
+- Docs: `README.md` and `README.ko.md` say the same.
 - Tool names, descriptions, parameters and errors are English: they are prompts for a model.
 - Code and comments are English.
 
@@ -243,5 +238,5 @@ through `jsValue()`. When a builder gains an option no test executes, add a case
 - `default_popup` means `browserAction.onClicked` never fires.
 - Network requests are recorded only while the network tool's switch is on.
 - `setup.ps1` builds and packages the zip and can install Claude Code and Codex; `sync-secret.ps1`
-  registers the extension's key with them once the extension is installed (README, Setup). Shared
-  helpers live in `setup-common.ps1`.
+  registers the extension's key with them once the extension is installed. Shared helpers live in
+  `setup-common.ps1`.

@@ -1,6 +1,7 @@
 import { buildFindCode, FindMatchResult } from "../interaction-scripts";
 import { buildSnapshotCode } from "../page-snapshot";
 import { ELEMENT_RESOLVER_SOURCE, REF_ATTRIBUTE } from "../injected-common";
+import { stubRects } from "./rects";
 
 function find(
   phrase: string,
@@ -26,21 +27,10 @@ ${ELEMENT_RESOLVER_SOURCE}
   return new Function(`return ${code}`)() as string;
 }
 
-const originalRect = Element.prototype.getBoundingClientRect;
-
-beforeAll(() => {
-  Element.prototype.getBoundingClientRect = function () {
-    return { width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) } as DOMRect;
-  };
-});
-
-afterAll(() => {
-  Element.prototype.getBoundingClientRect = originalRect;
-});
+stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
 describe("find script", () => {
   beforeEach(() => {
-    delete (window as unknown as { __bcmRefs?: unknown }).__bcmRefs;
     document.body.innerHTML = `
       <div id="c1" class="comment"><p>Looks good to me.</p><button>Edit</button></div>
       <div id="c2" class="comment"><p>Confirmed on <b>KR</b>: level was missing.</p><button>Edit</button></div>

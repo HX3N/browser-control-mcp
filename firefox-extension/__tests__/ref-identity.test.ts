@@ -1,6 +1,7 @@
 import { buildSnapshotCode } from "../page-snapshot";
 import { ELEMENT_RESOLVER_SOURCE, REF_ATTRIBUTE } from "../injected-common";
 import type { ElementTarget } from "@browser-control-mcp/common";
+import { stubRects } from "./rects";
 
 interface Resolved {
   text: string;
@@ -39,30 +40,9 @@ function refOf(name: string): string {
 }
 
 describe("ref identity", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return {
-        width: 10,
-        height: 10,
-        top: 0,
-        left: 0,
-        right: 10,
-        bottom: 10,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   beforeEach(() => {
-    delete (window as unknown as { __bcmRefs?: unknown }).__bcmRefs;
     document.body.innerHTML = `
       <nav>
         <ul>

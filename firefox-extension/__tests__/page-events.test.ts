@@ -14,7 +14,7 @@ describe("page events", () => {
     forgetPageEvents(2);
   });
 
-  it("survives the document that produced it", () => {
+  it("survives the document that produced it and is reported by one drain only", () => {
     recordPageEvent(1, "dialog", "alert: raised before the redirect");
     recordPageEvent(1, "dialog", "alert: raised after it");
 
@@ -22,17 +22,14 @@ describe("page events", () => {
       "alert: raised before the redirect",
       "alert: raised after it",
     ]);
-  });
-
-  it("empties on drain so one command never reports another's events", () => {
-    recordPageEvent(1, "dialog", "alert: once");
-
-    expect(drainPageEvents(1).dialogs).toHaveLength(1);
     expect(drainPageEvents(1).dialogs).toHaveLength(0);
   });
 
-  it("keeps a guard announcement out of the console channel", () => {
-    recordPageEvent(1, "guard", "https://example.com/");
+  it.each([
+    ["a guard announcement", "guard", "https://example.com/"],
+    ["a text watcher's report", "text-change", "c1"],
+  ] as const)("keeps %s out of the events a command drains", (_name, channel, text) => {
+    recordPageEvent(1, channel, text);
 
     expect(drainPageEvents(1)).toEqual({ dialogs: [], console: [] });
   });
@@ -74,11 +71,5 @@ describe("waiting for a text change", () => {
     recordPageEvent(1, "text-change", "c1");
 
     await expect(wait).resolves.toBe("timeout");
-  });
-
-  it("never lands in the events a command drains", () => {
-    recordPageEvent(1, "text-change", "c1");
-
-    expect(drainPageEvents(1)).toEqual({ dialogs: [], console: [] });
   });
 });

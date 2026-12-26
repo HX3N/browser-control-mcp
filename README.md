@@ -54,19 +54,19 @@ addressed by a `ref` from a page read or by a CSS selector.
 `Alt+Shift+B` or the toolbar icon.
 
 - **Connection** — connected sessions per port, each port switchable
-- **Permission** — access scope and its site list; `+ Current tab` adds the tab in front
-- **Browser permissions** — opening, closing and listing tabs, browsing history, window size
-- **Interaction permissions** — one switch per capability, hidden-content reads, background work
-- **New tabs** — container and window placement for tabs this session opens
-- **Agent window display** — leave its window in front or place it behind yours
-- **Display** — tab icon, aurora, action highlight, badge, region box size, tab hold time
+- **Access** — access scope and its site list, allowed addresses; `+ Current tab` adds the tab in
+  front
+- **Behaviour** — background work, window and container of new tabs, command wait (how long a tab
+  stays held between commands)
+- **Reading**, **Acting**, **Tabs and windows** — one switch per capability, hidden-content reads
+- **Display** — tab icon, aurora, status badge, action highlight, region box depth
 
 | Scope                   | Behaviour                                                              |
 | ----------------------- | ---------------------------------------------------------------------- |
 | **Allowlist** (default) | Only listed sites and tabs granted one at a time; a grant ends on navigation |
 | **Denylist**            | Everywhere except listed sites                                          |
 
-**Allowed addresses** — `HTTPS` (default), `DEV` (adds `http://` on loopback), `HTTP`. Privileged
+**Allowed addresses** — `HTTPS`, `DEV` (default, adds `http://` on loopback), `HTTP`. Privileged
 URLs are refused by Firefox regardless. The setting gates opening and navigating and filters the
 URLs `list-page-media` and `read-network-requests` return.
 
@@ -84,7 +84,7 @@ switch.
   until the next command, the script itself shown in a panel
 
 A held tab that a command leaves fades to grey until a command returns. The hold outlives the
-pauses between commands and ends with the tab, the socket, or the popup's hold time. Native
+pauses between commands and ends with the tab, the session, or the popup's **Command wait**. Native
 dialogs are answered before they open and reported with the result.
 
 Colours and timings are on the options page, along with an **Overlay preview** button that plays
@@ -109,7 +109,7 @@ doubt. Experimental; use at your own risk.
 - Split view puts both tabs in a screenshot.
 - Containers: a tab in the default container looks signed out. **Auto**, the default, opens in the
   container `open-browser-tab` asks for and follows the tab in front when it asks for none.
-  **Current** always follows the tab in front, **Fixed** pins one container by name; both ignore
+  **This tab** always follows the tab in front, **Pick** pins one container by name; both ignore
   the parameter, and the answer says the container the tab landed in.
 - The popup's **Open new tabs** setting chooses the window: **Auto** (default) follows
   `newWindow`, **My window** always uses your browser window, and **Agent window** always opens
@@ -136,8 +136,6 @@ package and install from `about:addons`:
 npm run package     # firefox-extension/web-ext-artifacts/browser_control_mcp-<version>.zip
 ```
 
-The settings page shows the secret key the server needs.
-
 ### Connect the server
 
 Two scripts, one per job. `setup.ps1` can install Claude Code and Codex when they are missing,
@@ -157,29 +155,17 @@ again whenever the key changes.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\sync-secret.ps1
 ```
 
-By hand, for Claude Code:
+By hand, for Claude Code or Codex:
 
 ```
-claude mcp add browser-control \
-  --env EXTENSION_SECRET=<SECRET KEY> \
-  -- node /path/to/repo/mcp-server/dist/server.js
+claude mcp add browser-control --scope user --env EXTENSION_SECRET=<SECRET KEY> -- node /path/to/repo/mcp-server/dist/server.js
+codex mcp add browser-control --env EXTENSION_SECRET=<SECRET KEY> -- node /path/to/repo/mcp-server/dist/server.js
 ```
 
-For Codex:
-
-```
-codex mcp add browser-control \
-  --env EXTENSION_SECRET=<SECRET KEY> \
-  -- node /path/to/repo/mcp-server/dist/server.js
-```
-
-Any number of sessions can run at once over one port, 8089 by default. The first server to start
-takes the port and relays for the others, and commands of different sessions run side by side. When
-that server exits, a remaining one takes the port over and the extension reconnects within a few
-seconds; a session keeps the tabs it opened. If another program holds the port, the servers use the
-next free one of the 15 above it, which the extension tries as well. The extension keeps a server
-only after it answers a greeting signed with the same secret key, and drops one that stops answering
-pings.
+Any number of sessions can run side by side over one port: 8089, or the next free one of the 15
+above it when another program holds it. The first server to start relays for the others; when it
+exits, another takes over within a few seconds and each session keeps the tabs it opened. The
+extension keeps only servers that hold the same secret key.
 
 A command waits up to 10 seconds for the extension to connect. When the connection drops before
 the extension answers, the command fails at once and says it may already have run; the extension
@@ -187,11 +173,5 @@ reconnects within a few seconds, and the tool can be called again.
 
 ## Development
 
-```
-npm run build                        # nx
-cd firefox-extension; npm test       # jest
-npm run package                      # zip
-```
-
-UI strings live in `firefox-extension/_locales/{en,ko}/messages.json`. Structure:
-[CLAUDE.md](./CLAUDE.md).
+Tests: `npm test` in `firefox-extension`. UI strings:
+`firefox-extension/_locales/{en,ko}/messages.json`. Structure: [CLAUDE.md](./CLAUDE.md).

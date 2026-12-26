@@ -30,29 +30,6 @@ function outcome(): TextWatchOutcome | null {
     .__bcmWatchResult;
 }
 
-const BLOCKS = ["P", "DIV", "LI", "H1", "H2", "H3", "SECTION", "ARTICLE"];
-
-function stubInnerText() {
-  Object.defineProperty(HTMLElement.prototype, "innerText", {
-    configurable: true,
-    get(this: HTMLElement) {
-      const walk = (node: Node): string => {
-        if (node.nodeType === Node.TEXT_NODE) {
-          return node.textContent ?? "";
-        }
-        const el = node as HTMLElement;
-        const inner = Array.from(el.childNodes).map(walk).join("");
-        return BLOCKS.includes(el.tagName) ? `\n${inner}\n` : inner;
-      };
-      return Array.from(this.childNodes)
-        .map(walk)
-        .join("")
-        .replace(/\n{2,}/g, "\n")
-        .replace(/^\n|\n$/g, "");
-    },
-  });
-}
-
 function append(parent: Element, text: string) {
   const p = document.createElement("p");
   p.textContent = text;
@@ -70,7 +47,6 @@ describe("text watch script", () => {
   beforeEach(() => {
     jest.useFakeTimers();
     sendMessage.mockClear();
-    stubInnerText();
     document.body.innerHTML = `<div id="log"><p>A: hi</p></div><div id="clock">0</div>`;
     log = document.getElementById("log")!;
     clock = document.getElementById("clock")!;
@@ -162,23 +138,16 @@ describe("text watch script", () => {
     expect(outcome()).toMatchObject({ added: "", removed: "A: hi" });
   });
 
-  it("answers at once for a zero timeout, without watching", async () => {
-    const started = install("A: hi\n0", 0);
-
-    expect(started.settled).toBe(true);
-    expect(started.added).toBe("");
-    append(log, "B: one");
-    await samples(6);
-    expect(sendMessage).not.toHaveBeenCalled();
-  });
-
-  it("carries the added line straight out of a zero timeout", () => {
+  it("answers at once for a zero timeout with the added line, without watching", async () => {
     append(log, "B: one");
 
     const started = install("A: hi\n0", 0);
 
     expect(started.settled).toBe(true);
     expect(started.added).toBe("B: one");
+    append(log, "C: two");
+    await samples(6);
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 
   it("ignores a clock outside the watched element", async () => {

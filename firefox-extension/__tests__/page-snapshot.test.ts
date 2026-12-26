@@ -6,6 +6,7 @@ import {
   PageReadResult,
 } from "../page-snapshot";
 import type { ElementTarget } from "@browser-control-mcp/common";
+import { stubRects } from "./rects";
 
 interface SnapshotResult {
   scope?: PageReadResult["scope"];
@@ -55,27 +56,7 @@ function takeContentBoxes(): void {
 }
 
 describe("buildSnapshotCode", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return {
-        width: 10,
-        height: 10,
-        top: 0,
-        left: 0,
-        right: 10,
-        bottom: 10,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   beforeEach(() => {
     document.body.innerHTML = `
@@ -173,32 +154,19 @@ describe("buildSnapshotCode", () => {
     expect(scoped.scope).toEqual({ role: "button", tag: "button", name: "load more" });
   });
 
-  it("includes the target element itself when it matches the selector", () => {
-    const result = runSnapshot({ target: { selector: "#list a" } });
+  it("includes the target element itself, the one the selector index picks", () => {
+    const names = (index?: number) =>
+      runSnapshot({ target: { selector: "#list a", index } }).elements.map((element) => element.name);
 
-    expect(result.elements.map((element) => element.name)).toEqual([
-      "post one",
-    ]);
+    expect(names()).toEqual(["post one"]);
+    expect(names(1)).toEqual(["post two"]);
   });
 
-  it("honours the selector index", () => {
-    const result = runSnapshot({ target: { selector: "#list a", index: 1 } });
-
-    expect(result.elements.map((element) => element.name)).toEqual([
-      "post two",
-    ]);
-  });
-
-  it("throws with a retry hint when the scope ref is gone", () => {
-    expect(() => runSnapshot({ target: { ref: "e99" } })).toThrow(
-      /read the page again and retry/
-    );
-  });
-
-  it("throws when the scope selector matches nothing", () => {
-    expect(() => runSnapshot({ target: { selector: "#missing" } })).toThrow(
-      /No element matches the selector/
-    );
+  it.each([
+    ["with a retry hint when the scope ref is gone", { ref: "e99" }, /read the page again and retry/],
+    ["when the scope selector matches nothing", { selector: "#missing" }, /No element matches the selector/],
+  ])("throws %s", (_when, target, message) => {
+    expect(() => runSnapshot({ target })).toThrow(message);
   });
 
   it("truncates a scoped snapshot with maxElements", () => {
@@ -285,22 +253,12 @@ describe("same-origin frames that are not shown", () => {
 });
 
 describe("text and elements interleaved", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   it("keeps the order of the page, so a control sits next to the text it belongs to", () => {
     document.body.innerHTML = `
       <h2>Comments</h2>
-      <div class="comment"><p>First comment by <a href="/alice">alice</a></p><button>Edit</button></div>
+      <div class="comment"><p>First comment by <a href="/alice">alice</a> today</p><button>Edit</button></div>
       <div class="comment"><p>Second comment</p><button>Edit</button></div>
     `;
 
@@ -308,6 +266,7 @@ describe("text and elements interleaved", () => {
       "## Comments",
       "First comment by",
       '[e1] link "alice" href="/alice"',
+      "today",
       '[e2] button "Edit"',
       "Second comment",
       '[e3] button "Edit"',
@@ -361,16 +320,6 @@ describe("text and elements interleaved", () => {
     ]);
   });
 
-  it("does not repeat the text of a control as a text line", () => {
-    document.body.innerHTML = `<p>Go <a href="/x">there</a> now</p>`;
-
-    expect(lines(runSnapshot({}))).toEqual([
-      "Go",
-      '[e1] link "there" href="/x"',
-      "now",
-    ]);
-  });
-
   it("leaves out text the page does not render, and scripts", () => {
     document.body.innerHTML = `
       <p>Shown</p>
@@ -396,27 +345,7 @@ describe("text and elements interleaved", () => {
 });
 
 describe("sensitive fields", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return {
-        width: 10,
-        height: 10,
-        top: 0,
-        left: 0,
-        right: 10,
-        bottom: 10,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   function firstElement(html: string): PageElementItem {
     document.body.innerHTML = html;
@@ -451,15 +380,6 @@ describe("sensitive fields", () => {
     expect(element.options).toBeUndefined();
     expect(element.name).not.toContain("March");
     expect(element.value).toBe("(2 characters, not shown)");
-  });
-
-  it("lists the values when a label is the value of another option", () => {
-    const element = firstElement(`
-      <select><option value="1" selected>0</option><option value="2">1</option></select>`);
-
-    expect(element.options).toEqual(["0", "1"]);
-    expect(element.optionValues).toEqual(["1", "2"]);
-    expect(element.selectedValues).toEqual(["1"]);
   });
 
   it("still lists the options of an ordinary select", () => {

@@ -215,50 +215,35 @@ describe("stalled pages", () => {
     );
   });
 
-  it("reports a page still parsing as loading, not as frozen", async () => {
+  it.each([
+    [
+      "a page still parsing as loading, not as frozen",
+      "loading",
+      { cmd: "read-page", correlationId: "c11" },
+      /still loading \(readyState "loading"\)/,
+    ],
+    [
+      "a loaded page whose script runs long as slow, not as loading",
+      "complete",
+      { cmd: "execute-js", correlationId: "c15", code: "await new Promise(() => undefined);" },
+      /script did not finish within 10 seconds/,
+    ],
+  ])("reports %s", async (_name, readyState, request, error) => {
     jest.useFakeTimers();
     (browser.tabs.executeScript as jest.Mock).mockImplementation(
       (_tabId, details) =>
         SUPPORT_MARKERS.some((marker) => String(details.code).includes(marker))
           ? Promise.resolve(ANY_RESULT)
           : String(details.code) === "document.readyState"
-          ? Promise.resolve(["loading"])
+          ? Promise.resolve([readyState])
           : new Promise(() => undefined)
     );
 
     const pending = messageHandler.handleDecodedMessage({
-      cmd: "read-page",
       tabId: TAB_ID,
-      correlationId: "c11",
+      ...request,
     } as ServerMessageRequest);
-    const settled = expect(pending).rejects.toThrow(
-      /still loading \(readyState "loading"\)/
-    );
-
-    await jest.advanceTimersByTimeAsync(12_500);
-    await settled;
-  });
-
-  it("reports a loaded page whose script runs long as slow, not as loading", async () => {
-    jest.useFakeTimers();
-    (browser.tabs.executeScript as jest.Mock).mockImplementation(
-      (_tabId, details) =>
-        SUPPORT_MARKERS.some((marker) => String(details.code).includes(marker))
-          ? Promise.resolve(ANY_RESULT)
-          : String(details.code) === "document.readyState"
-          ? Promise.resolve(["complete"])
-          : new Promise(() => undefined)
-    );
-
-    const pending = messageHandler.handleDecodedMessage({
-      cmd: "execute-js",
-      tabId: TAB_ID,
-      correlationId: "c15",
-      code: "await new Promise(() => undefined);",
-    } as ServerMessageRequest);
-    const settled = expect(pending).rejects.toThrow(
-      /script did not finish within 10 seconds/
-    );
+    const settled = expect(pending).rejects.toThrow(error);
 
     await jest.advanceTimersByTimeAsync(12_500);
     await settled;

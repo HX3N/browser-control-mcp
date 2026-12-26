@@ -120,16 +120,6 @@ describe("connection handshake", () => {
     client.disconnect();
   });
 
-  it("dials once the port answers", async () => {
-    (globalThis.fetch as jest.Mock).mockResolvedValue({ status: 426 });
-    const client = new WebsocketClient(8089, SECRET);
-    client.connect();
-    await until(() => FakeSocket.all.length === 1);
-
-    expect(FakeSocket.all[0].url).toBe("ws://localhost:8089");
-    client.disconnect();
-  });
-
   it("dials nothing when disconnected before the probe answers", async () => {
     let answer: (response: { status: number }) => void = () => {};
     (globalThis.fetch as jest.Mock).mockReturnValue(
@@ -146,10 +136,11 @@ describe("connection handshake", () => {
     expect(FakeSocket.all.length).toBe(0);
   });
 
-  it("opens with a hello signed over its own nonce", async () => {
+  it("dials the port that answered and opens with a hello signed over its own nonce", async () => {
     const client = new WebsocketClient(8089, SECRET);
     client.connect();
     await until(() => FakeSocket.all.length > 0);
+    expect(FakeSocket.all[0].url).toBe("ws://localhost:8089");
     FakeSocket.all[0].open();
     await until(() => FakeSocket.all[0].sent.length > 0);
 
@@ -192,11 +183,10 @@ describe("connection handshake", () => {
     await until(() => socket.readyState === FakeSocket.CLOSED);
 
     expect(client.isConnected()).toBe(false);
-    expect(socket.readyState).toBe(FakeSocket.CLOSED);
     client.disconnect();
   });
 
-  it("ignores commands that arrive before the welcome", async () => {
+  it("ignores commands until the welcome, then passes the signed ones on", async () => {
     const client = new WebsocketClient(8089, SECRET);
     const received = jest.fn();
     client.addMessageListener(received);
@@ -205,19 +195,14 @@ describe("connection handshake", () => {
     const socket = FakeSocket.all[0];
     socket.open();
     await until(() => socket.sent.length > 0);
-    const payload = { cmd: "get-tab-list", correlationId: "a1" };
-    socket.receive({ payload, signature: sign(JSON.stringify(payload)) });
+    const early = { cmd: "get-tab-list", correlationId: "a1" };
+    socket.receive({ payload: early, signature: sign(JSON.stringify(early)) });
     await settle();
-
     expect(received).not.toHaveBeenCalled();
-    client.disconnect();
-  });
 
-  it("passes signed commands on after the welcome", async () => {
-    const client = new WebsocketClient(8089, SECRET);
-    const received = jest.fn();
-    client.addMessageListener(received);
-    const { socket } = await openAndGreet(client);
+    const { nonce } = socket.sent[0];
+    socket.receive({ control: "welcome", nonce, signature: sign(`welcome:${nonce}`) });
+    await until(() => client.isConnected());
     const payload = { cmd: "get-tab-list", correlationId: "a2" };
     socket.receive({ payload, signature: sign(JSON.stringify(payload)) });
     await until(() => received.mock.calls.length > 0);
@@ -226,7 +211,7 @@ describe("connection handshake", () => {
     client.disconnect();
   });
 
-  it("ignores a sessions frame that arrives before the welcome", async () => {
+  it("ignores a sessions frame until the welcome, then passes it on", async () => {
     const client = new WebsocketClient(8089, SECRET);
     const listed = jest.fn();
     client.addSessionsListener(listed);
@@ -237,16 +222,11 @@ describe("connection handshake", () => {
     await until(() => socket.sent.length > 0);
     socket.receive({ control: "sessions", open: ["s1"] });
     await settle();
-
     expect(listed).not.toHaveBeenCalled();
-    client.disconnect();
-  });
 
-  it("passes the sessions frame on after the welcome", async () => {
-    const client = new WebsocketClient(8089, SECRET);
-    const listed = jest.fn();
-    client.addSessionsListener(listed);
-    const { socket } = await openAndGreet(client);
+    const { nonce } = socket.sent[0];
+    socket.receive({ control: "welcome", nonce, signature: sign(`welcome:${nonce}`) });
+    await until(() => client.isConnected());
     socket.receive({ control: "sessions", open: ["s1", "s2"] });
     await until(() => listed.mock.calls.length > 0);
 
@@ -265,7 +245,6 @@ describe("connection handshake", () => {
     await until(() => FakeSocket.all.length === 2);
 
     expect(FakeSocket.all[0].readyState).toBe(FakeSocket.CLOSED);
-    expect(FakeSocket.all.length).toBe(2);
     client.disconnect();
   });
 });
@@ -307,7 +286,6 @@ describe("liveness ping", () => {
     expect(socket.readyState).toBe(FakeSocket.CLOSED);
     expect(ended).toHaveBeenCalledTimes(1);
     expect(client.isConnected()).toBe(false);
-    expect(FakeSocket.all.length).toBe(2);
     client.disconnect();
   });
 });

@@ -5,6 +5,7 @@ import {
   PageReadResult,
 } from "../page-snapshot";
 import type { ElementTarget } from "@browser-control-mcp/common";
+import { stubRects } from "./rects";
 
 function read(options: { target?: ElementTarget; includeHidden?: boolean } = {}): PageReadResult {
   const code = buildSnapshotCode({
@@ -44,14 +45,16 @@ describe("controls a read lists", () => {
   });
 
   it("adds option values only when a label cannot pick one out", () => {
-    const [repeated, blank] = listed(`
+    const [repeated, blank, crossed] = listed(`
       <select><option value="1">Same</option><option value="2" selected>Same</option></select>
       <select><option value="none"></option><option value="kr" selected>Korea</option></select>
+      <select><option value="1" selected>0</option><option value="2">1</option></select>
     `);
 
     expect(repeated.optionValues).toEqual(["1", "2"]);
     expect(repeated.selectedValues).toEqual(["2"]);
     expect(blank.optionValues).toEqual(["none", "kr"]);
+    expect(crossed).toMatchObject({ options: ["0", "1"], optionValues: ["1", "2"], selectedValues: ["1"] });
   });
 
   it("lists the widget roles a custom dropdown, tree, grid or spinner uses", () => {
@@ -84,16 +87,17 @@ describe("controls a read lists", () => {
     expect(byName(items, "Many")?.role).toBe("listbox");
   });
 
-  it("lists every editing host once, with its text as the value", () => {
+  it("lists every editing host once, with its text as the value, and no editable span inside one", () => {
     const items = listed(`
       <div contenteditable="" aria-label="Empty flag">typed <b>bold</b></div>
       <div contenteditable="plaintext-only" aria-label="Plain">plain</div>
       <div contenteditable="false">Not editable</div>
+      <div contenteditable="true" aria-label="Body">x <span contenteditable="true">inner</span></div>
     `);
 
     expect(byName(items, "Empty flag")).toMatchObject({ role: "textbox", value: "typed bold" });
     expect(byName(items, "Plain")).toMatchObject({ role: "textbox", value: "plain" });
-    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.name)).toEqual(["Empty flag", "Plain", "Body"]);
   });
 
   it("lists a control that only an onclick attribute or a popup relation marks", () => {
@@ -118,28 +122,23 @@ describe("controls a read lists", () => {
     expect(items.map((item) => item.name)).toEqual(["Section", "Menu"]);
   });
 
-  it("lists the pointer boundary of a role-less option list, not the text inside it", () => {
+  it("lists a role-less pointer control at its boundary, not what inherits the pointer inside it", () => {
+    const longText = "words ".repeat(30);
     const items = listed(`
       <ul>
         <li style="cursor: pointer"><span>Seoul</span></li>
         <li style="cursor: pointer">Busan</li>
       </ul>
       <label for="agree" style="cursor: pointer">Agree</label><input id="agree" type="checkbox">
+      <div style="cursor: pointer" aria-label="Card"><span style="cursor: pointer">Card title</span> ${longText}</div>
     `);
 
     expect(items.filter((item) => item.role === "clickable?").map((item) => item.name)).toEqual([
       "Seoul",
       "Busan",
+      "Card",
     ]);
     expect(items.find((item) => item.tag === "label")).toBeUndefined();
-  });
-
-  it("does not repeat a pointer inherited from a clickable parent", () => {
-    const items = listed(`
-      <div style="cursor: pointer"><span style="cursor: pointer">Card title</span></div>
-    `);
-    expect(items).toHaveLength(1);
-    expect(items[0].tag).toBe("div");
   });
 
   const shownBehindLabel: [
@@ -260,11 +259,6 @@ describe("controls a read lists", () => {
     expect(items.map((item) => item.role)).toEqual(["tree", "treeitem"]);
   });
 
-  it("does not list an editable span inside an editing host as a control of its own", () => {
-    const items = listed(`<div contenteditable="true" aria-label="Body">x <span contenteditable="true">inner</span></div>`);
-    expect(items.map((item) => item.name)).toEqual(["Body"]);
-  });
-
   it("keeps a long label as text, since the name carries only its start", () => {
     const terms = "I have read the terms of service and agree to all of them, including the parts about data, billing and the arbitration clause at the end.";
     document.body.innerHTML = `<label for="agree">${terms}</label><input id="agree" type="checkbox">`;
@@ -368,17 +362,7 @@ describe("controls a read lists", () => {
 });
 
 describe("outline keeps an open popup", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { left: 0, top: 0, width: 100, height: 20 } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 100, height: 20 });
 
   it("keeps the trigger of a popup as a region, so it can be opened from the outline", () => {
     const links = Array.from({ length: 150 }, (_, i) => `<a href="/l/${i}">Link ${i}</a>`).join("");
@@ -477,17 +461,7 @@ describe("the line a control is written as", () => {
 });
 
 describe("a field and its label", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { left: 0, top: 0, width: 100, height: 20 } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 100, height: 20 });
 
   it("names the field after the label alone and does not repeat the label as text", () => {
     document.body.innerHTML = `

@@ -16,7 +16,6 @@ import {
   buildInPageNavigationCheckCode,
   buildMediaFetchCode,
   buildRegionBoxCode,
-  buildSelectOptionCode,
   buildTextResultCode,
   buildDownloadUrlCode,
   buildUploadChunkCode,
@@ -27,7 +26,6 @@ import {
 import {
   DEFAULT_OVERLAY_COLORS,
 } from "../extension-config";
-import { FRAME_VISIBILITY_CODE } from "../frames";
 
 const target = { ref: "e7", selector: undefined, index: 0 };
 const bySelector = { ref: undefined, selector: "#list", index: 2 };
@@ -90,15 +88,6 @@ const cases: [string, string][] = [
   ["in-page navigation, start", buildInPageNavigateCode("https://example.com/a?b='c'")],
   ["in-page navigation, check", buildInPageNavigationCheckCode({ via: "link", before: "https://example.com/" }, true)],
   ["text result, scoped by ref", buildTextResultCode(target)],
-  [
-    "select option",
-    buildSelectOptionCode({
-      cmd: "select-option",
-      tabId: 1,
-      ...target,
-      values: ["a", "b'c"],
-    }),
-  ],
   ["hover", buildHoverCode({ cmd: "hover-element", tabId: 1, ...bySelector })],
   [
     "drag",
@@ -128,7 +117,6 @@ const cases: [string, string][] = [
     }),
   ],
   ["quiet probe", buildQuietProbeCode(false)],
-  ["frame visibility", FRAME_VISIBILITY_CODE],
 ];
 describe("injected script builders emit parsable JavaScript", () => {
   for (const [name, code] of cases) {
@@ -139,46 +127,22 @@ describe("injected script builders emit parsable JavaScript", () => {
 });
 
 describe("execute js results", () => {
-  it("allows await in the function body", async () => {
-    await expect(
-      runExecuteJs("await Promise.resolve(1); return 42;")
-    ).resolves.toEqual({ result: "42", isTruncated: false });
-  });
-
-  it("awaits a returned promise", async () => {
-    await expect(
-      runExecuteJs("return Promise.resolve({ answer: 42 });")
-    ).resolves.toEqual({
-      result: JSON.stringify({ answer: 42 }),
-      isTruncated: false,
-    });
-  });
-
-  it("rejects when the returned promise rejects", async () => {
-    await expect(
-      runExecuteJs('return Promise.reject(new Error("async boom"));')
-    ).rejects.toThrow("async boom");
-  });
-
-  it("turns a thrown value that is not an Error into one", async () => {
-    await expect(
-      runExecuteJs('await Promise.resolve(); throw "plain reason";')
-    ).rejects.toThrow("plain reason");
-  });
-
-  it("preserves synchronous returns", async () => {
+  it.each([
+    ["allows await in the function body", "await Promise.resolve(1); return 42;", "42"],
+    ["awaits a returned promise", "return Promise.resolve({ answer: 42 });", JSON.stringify({ answer: 42 })],
+    ["preserves synchronous returns", "return document.title;", "Browser Control"],
+    ["preserves DOM summaries", "return document.querySelector('button');", '[button "Run now"]'],
+  ])("%s", async (_name, code, result) => {
     document.title = "Browser Control";
-    await expect(runExecuteJs("return document.title;")).resolves.toEqual({
-      result: "Browser Control",
-      isTruncated: false,
-    });
+    document.body.innerHTML = "<button>Run now</button>";
+    await expect(runExecuteJs(code)).resolves.toEqual({ result, isTruncated: false });
   });
 
-  it("preserves DOM summaries", async () => {
-    document.body.innerHTML = "<button>Run now</button>";
-    await expect(
-      runExecuteJs("return document.querySelector('button');")
-    ).resolves.toEqual({ result: '[button "Run now"]', isTruncated: false });
+  it.each([
+    ["rejects when the returned promise rejects", 'return Promise.reject(new Error("async boom"));', "async boom"],
+    ["turns a thrown value that is not an Error into one", 'await Promise.resolve(); throw "plain reason";', "plain reason"],
+  ])("%s", async (_name, code, message) => {
+    await expect(runExecuteJs(code)).rejects.toThrow(message);
   });
 
   it("truncates the resolved value", async () => {

@@ -40,11 +40,23 @@ describe("interaction scripts run against a document", () => {
 
   it("selects by value before label when an earlier option's label is the same", () => {
     document.body.innerHTML = `
-      <select id="n"><option value="0">1</option><option value="1">2</option></select>`;
+      <select id="n"><option value="0">1</option><option value="1">It's 2</option></select>`;
     run(buildSelectOptionCode({ cmd: "select-option", tabId: 1, selector: "#n", values: ["1"] }));
     expect((document.getElementById("n") as HTMLSelectElement).selectedIndex).toBe(1);
-    run(buildSelectOptionCode({ cmd: "select-option", tabId: 1, selector: "#n", values: ["2"] }));
+    run(buildSelectOptionCode({ cmd: "select-option", tabId: 1, selector: "#n", values: ["It's 2"] }));
     expect((document.getElementById("n") as HTMLSelectElement).selectedIndex).toBe(1);
+  });
+
+  it("names a button input target by its value and never shows another field's value", () => {
+    document.body.innerHTML = `
+      <input id="send" type="submit" value="Send">
+      <input id="secret" type="password" value="hunter22">
+    `;
+    const targetOf = (selector: string) =>
+      run<ClickResult>(buildClickCode({ cmd: "click-element", tabId: 1, selector })).target;
+
+    expect(targetOf("#send")).toBe('input "Send"');
+    expect(targetOf("#secret")).toBe("input");
   });
 
   it("clicks and reports the click count", () => {

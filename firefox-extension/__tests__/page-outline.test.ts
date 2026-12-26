@@ -6,6 +6,7 @@ import {
 import { DEFAULT_OUTLINE_ELEMENT_THRESHOLD } from "../extension-config";
 import { REF_ATTRIBUTE } from "../injected-common";
 import type { ElementTarget } from "@browser-control-mcp/common";
+import { stubRects } from "./rects";
 
 function runSnapshot(options: {
   full?: boolean;
@@ -41,17 +42,7 @@ function largePage(): void {
 }
 
 describe("outline of a large page", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { width: 10, height: 10, top: 0, left: 0, right: 10, bottom: 10, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   it("returns regions instead of text once the page passes the element threshold", () => {
     largePage();

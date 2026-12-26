@@ -117,29 +117,6 @@ export const COMMAND_TO_TOOL_ID: Record<ServerMessageRequest["cmd"], string> = {
   "execute-js": "execute-javascript",
 };
 
-export const PAGE_ACCESS_COMMANDS: ReadonlySet<ServerMessageRequest["cmd"]> =
-  new Set([
-    "navigate-tab",
-    "read-page",
-    "find-highlight",
-    "capture-screenshot",
-    "get-media",
-    "fetch-media",
-    "wait-for-page",
-    "click-element",
-    "hover-element",
-    "drag-element",
-    "select-option",
-    "scroll-page",
-    "type-text",
-    "press-key",
-    "upload-files",
-    "upload-chunk",
-    "download-file",
-    "get-network-requests",
-    "execute-js",
-  ]);
-
 export type PermissionMode = "denylist" | "allowlist";
 
 export const DEFAULT_PERMISSION_MODE: PermissionMode = "allowlist";

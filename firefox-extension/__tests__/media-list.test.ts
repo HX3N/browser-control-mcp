@@ -1,4 +1,5 @@
 import { buildMediaListCode, MediaListResult } from "../interaction-scripts";
+import { stubRects } from "./rects";
 
 function listMedia(includeHidden = false): MediaListResult {
   const code = buildMediaListCode(undefined, includeHidden);
@@ -6,17 +7,7 @@ function listMedia(includeHidden = false): MediaListResult {
 }
 
 describe("media list script", () => {
-  const originalRect = Element.prototype.getBoundingClientRect;
-
-  beforeAll(() => {
-    Element.prototype.getBoundingClientRect = function () {
-      return { width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) } as DOMRect;
-    };
-  });
-
-  afterAll(() => {
-    Element.prototype.getBoundingClientRect = originalRect;
-  });
+  stubRects({ left: 0, top: 0, width: 10, height: 10 });
 
   beforeEach(() => {
     document.body.innerHTML = `

@@ -5,7 +5,7 @@
 </div>
 
 > [!IMPORTANT]
-> 이 저장소는 [eyalzh/browser-control-mcp](https://github.com/eyalzh/browser-control-mcp)의 포크입니다
+> 이 저장소는 [eyalzh/browser-control-mcp](https://github.com/eyalzh/browser-control-mcp)의 포크입니다.
 
 # Browser Control MCP
 
@@ -51,21 +51,20 @@
 
 `Alt+Shift+B` 또는 툴바 아이콘.
 
-- **연결** — 포트별로 연결된 세션 수, 포트마다 켜고 끔
-- **권한** — 권한 범위와 사이트 목록. `+ 현재 탭`은 앞에 있는 탭을 추가
-- **브라우저 권한** — 탭 열기·닫기·목록, 방문 기록, 창 크기
-- **상호작용 권한** — 기능별 스위치, 숨은 내용 읽기, 백그라운드 작업
-- **새 탭** — 이 세션이 여는 탭의 컨테이너와 창 위치
-- **전용 창 표시** — 전용 창을 내 창 앞이나 뒤에 배치
-- **표시** — 탭 아이콘, 오로라, 동작 강조, 배지, 구역 상자 크기, 탭 유지 시간
+- **연결 상태** — 포트별로 연결된 세션 수, 포트마다 켜고 끔
+- **접근 권한** — 권한 범위와 사이트 목록, 접근 허용 주소. `+ 현재 탭`은 앞에 있는 탭을 추가
+- **동작 방식** — 백그라운드 작업, 새 탭의 창과 컨테이너, 명령 대기 시간(명령 사이에 탭을 잡고
+  있는 시간)
+- **읽기**, **조작**, **탭과 창** — 기능별 스위치, 숨은 내용 읽기
+- **표시** — 탭 아이콘, 오로라, 상태 배지, 동작 강조, 구역 상자 깊이
 
 | 범위                       | 동작                                                         |
 | -------------------------- | ------------------------------------------------------------ |
 | **화이트리스트** (기본값) | 목록의 사이트와 하나씩 허용한 탭만. 탭 허용은 페이지 이동 시 끝남 |
 | **블랙리스트**             | 목록의 사이트를 제외한 모든 곳                                |
 
-**접근 허용 주소** — `HTTPS`(기본), `DEV`(루프백의 `http://` 추가), `HTTP`. 특권 URL은 Firefox가
-어차피 거부합니다. 이 설정은 열기·이동을 막고 `list-page-media`·`read-network-requests`가 돌려주는
+**접근 허용 주소** — `HTTPS`, `DEV`(기본, 루프백의 `http://` 추가), `HTTP`. 특권 URL은 Firefox가
+어차피 거부합니다. 이 설정은 열기·이동을 제한하고 `list-page-media`·`read-network-requests`가 돌려주는
 URL도 거릅니다.
 
 ## 화면 효과
@@ -81,7 +80,7 @@ Shadow DOM에 그리며 페이지의 DOM과 포인터 이벤트를 건드리지 
   패널에 전문이 표시됨
 
 명령이 떠난 탭은 명령이 돌아올 때까지 회색으로 흐려집니다. 탭 유지는 명령 사이의 공백에도
-이어지며 탭 닫힘·소켓 종료·팝업의 유지 시간으로 끝납니다. 네이티브 대화상자는 뜨기 전에 답하고
+이어지며 탭 닫힘·세션 종료·팝업의 **명령 대기 시간**으로 끝납니다. 네이티브 대화상자는 뜨기 전에 답하고
 결과에 실어 보고합니다.
 
 색과 시간은 설정 페이지에 있고, 그곳의 **오버레이 미리보기** 버튼은 서버 없이 효과 하나하나를
@@ -105,7 +104,7 @@ Shadow DOM에 그리며 페이지의 DOM과 포인터 이벤트를 건드리지 
 - 컴팩트 모드는 툴바를 숨깁니다. `Alt+Shift+B`를 쓰십시오.
 - 분할 화면에서는 스크린샷에 두 탭이 담깁니다.
 - 컨테이너: 기본 컨테이너의 탭은 로그아웃 상태로 보입니다. 기본값인 **자율**은 `open-browser-tab`이
-  요청한 컨테이너로 열고, 요청이 없으면 앞 탭을 따릅니다. **현재**는 늘 앞 탭을 따르고 **지정**은
+  요청한 컨테이너로 열고, 요청이 없으면 앞 탭을 따릅니다. **현재 탭**은 늘 앞 탭을 따르고 **지정**은
   컨테이너 하나를 고정하며, 이 둘은 인자를 무시하고 응답이 실제로 열린 컨테이너를 알립니다.
 - 팝업의 **새 탭 열기**에서 창을 고릅니다. 기본값 **자율**은 `newWindow`를 따르고,
   **내 창**은 항상 브라우저 창에, **전용 창**은 항상 별도 팝업 창에 엽니다. **내 창**에서는
@@ -131,8 +130,6 @@ npm run build
 npm run package     # firefox-extension/web-ext-artifacts/browser_control_mcp-<version>.zip
 ```
 
-설정 페이지에 서버가 쓸 비밀 키가 표시됩니다.
-
 ### 서버 연결
 
 하는 일마다 스크립트가 하나씩 있습니다. `setup.ps1`은 Claude Code와 Codex가 없으면 설치할 수
@@ -151,27 +148,17 @@ Codex도 같은 서버를 함께 쓸 수 있습니다. 키가 바뀔 때마다 �
 powershell -NoProfile -ExecutionPolicy Bypass -File .\sync-secret.ps1
 ```
 
-직접 등록, Claude Code:
+직접 등록, Claude Code 또는 Codex:
 
 ```
-claude mcp add browser-control \
-  --env EXTENSION_SECRET=<SECRET KEY> \
-  -- node /path/to/repo/mcp-server/dist/server.js
+claude mcp add browser-control --scope user --env EXTENSION_SECRET=<SECRET KEY> -- node /path/to/repo/mcp-server/dist/server.js
+codex mcp add browser-control --env EXTENSION_SECRET=<SECRET KEY> -- node /path/to/repo/mcp-server/dist/server.js
 ```
 
-Codex:
-
-```
-codex mcp add browser-control \
-  --env EXTENSION_SECRET=<SECRET KEY> \
-  -- node /path/to/repo/mcp-server/dist/server.js
-```
-
-세션은 몇 개를 열어도 포트 하나(기본 8089)를 함께 씁니다. 먼저 뜬 서버가 포트를 잡아 나머지
-세션을 중계하고, 서로 다른 세션의 명령은 동시에 실행됩니다. 그 서버가 종료되면 남은 서버가
-포트를 이어받고 확장은 몇 초 안에 다시 연결되며, 세션이 연 탭은 그대로 유지됩니다. 다른
-프로그램이 포트를 쓰고 있으면 그 위 15개 가운데 빈 포트를 쓰고, 확장도 그 포트를 찾아봅니다.
-확장은 같은 비밀 키로 서명한 인사에 답한 서버만 연결로 두고, 핑에 답하지 않는 서버는 끊습니다.
+세션은 몇 개를 열어도 포트 하나를 함께 쓰며 동시에 실행됩니다. 포트는 8089이고, 다른 프로그램이
+쓰고 있으면 그 위 15개 가운데 빈 포트입니다. 먼저 뜬 서버가 나머지를 중계하고, 그 서버가
+종료되면 몇 초 안에 다른 서버가 이어받으며 세션이 연 탭은 그대로 유지됩니다. 확장은 비밀 키가
+같은 서버만 연결로 둡니다.
 
 명령은 확장이 연결될 때까지 최대 10초 기다립니다. 확장이 답하기 전에 연결이 끊기면 명령은
 이미 실행됐을 수 있다는 안내와 함께 바로 실패하고, 확장은 몇 초 안에 다시 연결되므로 도구를
@@ -179,11 +166,5 @@ codex mcp add browser-control \
 
 ## 개발
 
-```
-npm run build                        # nx
-cd firefox-extension; npm test       # jest
-npm run package                      # zip
-```
-
-UI 문자열은 `firefox-extension/_locales/{en,ko}/messages.json`에 있습니다. 구조:
-[CLAUDE.md](./CLAUDE.md).
+테스트: `firefox-extension`에서 `npm test`. UI 문자열:
+`firefox-extension/_locales/{en,ko}/messages.json`. 구조: [CLAUDE.md](./CLAUDE.md).

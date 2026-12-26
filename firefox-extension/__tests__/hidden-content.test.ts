@@ -92,9 +92,9 @@ function namesOf(page: PageReadResult): string[] {
     .map((item) => item.name);
 }
 
-function find(phrase: string): FindMatchResult[] {
-  return (new Function(`return ${buildFindCode(phrase, 20)}`)() as { matches: FindMatchResult[] })
-    .matches;
+function find(phrase: string, byName = false): FindMatchResult[] {
+  const code = buildFindCode(phrase, 20, false, false, byName);
+  return (new Function(`return ${code}`)() as { matches: FindMatchResult[] }).matches;
 }
 
 function media(): MediaListResult {
@@ -147,7 +147,7 @@ function hide(attributes: string): void {
       <p>HIDDEN words</p>
       <pre>HIDDEN pre</pre>
       <img src="https://example.com/hidden.png" alt="HIDDEN alt">
-      <button>HIDDEN button</button>
+      <button title="HIDDEN title">HIDDEN button</button>
       <details><summary>HIDDEN summary</summary><p>body</p></details>
       <button aria-expanded="false">HIDDEN toggle</button>
       <iframe id="near"></iframe>
@@ -164,7 +164,7 @@ function hide(attributes: string): void {
 describe.each(SUBTREE_WAYS)("content under %s", (_way, attributes) => {
   beforeEach(() => hide(attributes));
 
-  it("is not read as text, heading, pre, alt or control, and its text is counted", () => {
+  it("is not read, found, listed as media or waited for, hides the frames it holds, and has its text counted", () => {
     const page = read();
 
     expect(textOf(page)).toContain("open words");
@@ -173,15 +173,12 @@ describe.each(SUBTREE_WAYS)("content under %s", (_way, attributes) => {
     expect(namesOf(page)).toEqual(["Open"]);
     expect(page.hiddenTextChars).toBe(HIDDEN_TEXT_CHARS);
     expect(page.collapsed).toEqual([]);
-  });
 
-  it("does not show the frames it holds", () => {
-    expect(read().unreachableFrames.map((frame) => frame.hidden)).toEqual([true]);
+    expect(page.unreachableFrames.map((frame) => frame.hidden)).toEqual([true]);
     expect(shownFrames()).toEqual([false, false]);
-  });
 
-  it("is not found, listed as media, waited for or seen by a text wait", () => {
     expect(find("HIDDEN")).toEqual([]);
+    expect(find("HIDDEN", true)).toEqual([]);
     expect(find("FRAMED")).toEqual([]);
     expect(media().items.map((item) => item.alt)).toEqual(["open alt"]);
     expect(visibleMatch("#wrap button")).toBe(false);
@@ -291,16 +288,17 @@ describe("content that stays visible", () => {
     expectRead("round words");
   });
 
-  it("keeps what a scroll lock pushed above the screen", () => {
+  it("keeps what a scroll lock pushed above the screen, not what is parked off it", () => {
     document.body.setAttribute("style", "position:fixed");
     document.body.setAttribute("data-rect", "0,-500,1000,2000");
     document.body.innerHTML = `
       <p data-rect="0,-450,300,20">locked words</p>
       <p data-rect="-9999,0,300,20">parked words</p>
+      <p style="position:fixed" data-rect="0,-100,100,20">PARKED in a lock</p>
     `;
 
     expectRead("locked words");
-    expect(textOf(read())).not.toContain("parked words");
+    expect(textOf(read())).toBe("locked words");
   });
 
   it("keeps the name a visually hidden label gives a shown icon button", () => {
@@ -488,18 +486,6 @@ describe("a box fixed outside the viewport of a scrolled page", () => {
       expect(textOf(read())).toBe("held words");
     }
   );
-
-  it("is off the page under a scroll lock too, while the locked page is not", () => {
-    Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
-    document.body.setAttribute("style", "position:fixed");
-    document.body.setAttribute("data-rect", "0,-500,1000,2000");
-    document.body.innerHTML = `
-      <p data-rect="0,-450,300,20">locked words</p>
-      <p style="position:fixed" data-rect="0,-100,100,20">PARKED in a lock</p>
-    `;
-
-    expect(textOf(read())).toBe("locked words");
-  });
 });
 
 describe("an element without a box of its own", () => {
