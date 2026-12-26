@@ -19,8 +19,9 @@ import {
   isElementTargeted,
   jsValue,
   targetLiteral,
+  BLOCK_TAGS,
 } from "./injected-common";
-import { BLOCK_TAGS, INTERACTIVE_SELECTOR } from "./page-snapshot";
+import { INTERACTIVE_SELECTOR } from "./page-snapshot";
 
 export interface InteractionScriptResult {
   target: string;
@@ -791,13 +792,14 @@ ${RESOLVER_PRELUDE}
   }
 
   var wanted = ${jsValue(request.values)};
+  var optionValues = Array.from(el.options).map(function (option) { return option.value; });
   var chosen = [];
   for (var i = 0; i < el.options.length; i++) {
     var option = el.options[i];
     var optionText = (option.text || '').replace(/\\s+/g, ' ').trim();
     var matched = false;
     for (var w = 0; w < wanted.length; w++) {
-      if (option.value === wanted[w] || optionText === wanted[w]) { matched = true; break; }
+      if (option.value === wanted[w] || (optionText === wanted[w] && optionValues.indexOf(wanted[w]) === -1)) { matched = true; break; }
     }
     if (el.multiple) {
       option.selected = matched;
@@ -809,7 +811,7 @@ ${RESOLVER_PRELUDE}
   }
 
   if (chosen.length === 0) {
-    throw new Error('None of the requested values matched an option. Take a page-snapshot to list the available options.');
+    throw new Error('None of the requested values matched an option. Call read-page with the ref of the select to list its options.');
   }
 
   __bcmNotify(el);
@@ -849,7 +851,7 @@ export function buildExecuteJsCode(code: string, maxLength: number): string {
       return JSON.stringify(value, function (key, nested) {
         if (typeof Node !== 'undefined' && nested instanceof Node) { return __bcmSerialize(nested, depth + 1); }
         return nested;
-      }, 2);
+      });
     } catch (err) {
       return String(value);
     }
@@ -892,13 +894,15 @@ ${RESOLVER_PRELUDE}
   function visible(el) {
     var rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) { return false; }
-    var view = el.ownerDocument && el.ownerDocument.defaultView;
-    var style = view ? view.getComputedStyle(el) : null;
+    if (el.ownerDocument !== document && !__bcmFrameShown(el)) { return false; }
+    var style = __bcmStyleOf(el);
     if (!style) { return false; }
-    return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+    return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0' &&
+      !__bcmPaintedOut(el) && !__bcmOutOfReach(el, rect);
   }
 
   function check() {
+    __bcmBeginPass();
     var matches = [];
     var seen = new Set();
     try {
@@ -1101,6 +1105,16 @@ ${TEXT_LINES_SOURCE}
   var done = false;
   var timer = null;
 
+  // One that never ends is a spinner, and reading the page on its account would go on for the whole wait.
+  function animating() {
+    var doc = el.ownerDocument;
+    return !!doc.getAnimations && doc.getAnimations().some(function (animation) {
+      var timing = animation.effect && animation.effect.getComputedTiming();
+      return animation.playState === 'running' && !(timing && timing.endTime === Infinity);
+    });
+  }
+  var wasAnimating = animating();
+
   function stop() {
     done = true;
     if (timer) { clearTimeout(timer); timer = null; }
@@ -1128,7 +1142,11 @@ ${TEXT_LINES_SOURCE}
   }
   function sample() {
     if (done) { return; }
-    if (dirty) {
+    // An animation changes what is shown without a mutation, up to the frame it ends on.
+    var moving = animating();
+    var ended = wasAnimating && !moving;
+    wasAnimating = moving;
+    if (dirty || moving || ended) {
       dirty = false;
       var text;
       try { text = __bcmReadText(scope()); } catch (err) { return; }
@@ -1179,7 +1197,13 @@ ${TEXT_LINES_SOURCE}
   }
 
   var observer = new MutationObserver(function () { dirty = true; });
-  observer.observe(el.ownerDocument.documentElement, { childList: true, characterData: true, subtree: true });
+  observer.observe(el.ownerDocument.documentElement, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden']
+  });
   window.__bcmTextWatch = stop;
   arm();
 
@@ -1237,6 +1261,7 @@ ${RESOLVER_PRELUDE}
   var skipped = ['script', 'style', 'noscript', 'template'];
   var matches = [];
   if (!phrase) { return { matches: matches }; }
+  __bcmBeginPass();
 
   var base = 0;
   var stamped = __bcmQueryAll('[${REF_ATTRIBUTE}]');
@@ -1262,6 +1287,12 @@ ${RESOLVER_PRELUDE}
     __bcmRemember(ref, el);
     return ref;
   }
+  // A stamp writes an attribute, which makes the next layout read flush, so refs are handed out
+  // only after everything has been judged, in the order they were asked for.
+  var unstamped = [];
+  function stampAll() {
+    unstamped.forEach(function (held) { held[0].ref = stamp(held[1]); });
+  }
   function controls(block) {
     var found = [];
     var hiddenFound = [];
@@ -1274,7 +1305,8 @@ ${RESOLVER_PRELUDE}
     var all = found.concat(hiddenFound);
     var listed = [];
     for (var c = 0; c < all.length && c < maxControls; c++) {
-      var control = { ref: stamp(all[c]), label: __bcmLabel(all[c]) };
+      var control = { ref: '', label: __bcmLabel(all[c]) };
+      unstamped.push([control, all[c]]);
       if (c >= found.length) { control.hidden = true; }
       listed.push(control);
     }
@@ -1303,12 +1335,14 @@ ${RESOLVER_PRELUDE}
         }
         if (!hit) { continue; }
         if (matches.length >= maxMatches) { more = true; break; }
-        var named = { ref: stamp(candidate), tag: candidate.tagName.toLowerCase(), context: hit };
+        var named = { ref: '', tag: candidate.tagName.toLowerCase(), context: hit };
+        unstamped.push([named, candidate]);
         if (namedFrame) { named.frame = namedFrame; }
         if (!candidateVisible) { named.hidden = true; }
         matches.push(named);
       }
     }
+    stampAll();
     return { matches: matches, more: more };
   }
 
@@ -1329,7 +1363,7 @@ ${RESOLVER_PRELUDE}
     while ((node = walker.nextNode())) {
       var parent = node.parentElement;
       if (!parent || skipped.indexOf(parent.tagName.toLowerCase()) !== -1) { continue; }
-      var visible = __bcmVisible(parent);
+      var visible = __bcmVisible(parent) && __bcmTextShown(node);
       if (!visible && !includeHidden) { continue; }
       var block = container(node);
       var index = visible ? byContainer : hiddenByContainer;
@@ -1343,29 +1377,44 @@ ${RESOLVER_PRELUDE}
     }
   }
 
+  function excerpt(text, from, to) {
+    return (from > 0 ? '...' : '') + text.slice(from, to).trim() + (to < text.length ? '...' : '');
+  }
+  var withControls = new Set();
   var groups = visibleGroups.concat(hiddenGroups);
   for (var g = 0; g < groups.length && !more; g++) {
     var text = groups[g].text.replace(/\\s+/g, ' ');
     var hay = caseSensitive ? text : text.toLowerCase();
     var at = hay.indexOf(needle);
+    var span = null;
     while (at !== -1) {
       if (matches.length >= maxMatches) { more = true; break; }
       var from = Math.max(0, at - ${FIND_CONTEXT_CHARS});
       var to = Math.min(text.length, at + phrase.length + ${FIND_CONTEXT_CHARS});
-      var entry = {
-        ref: stamp(groups[g].el),
-        tag: groups[g].el.tagName.toLowerCase(),
-        context: (from > 0 ? '...' : '') + text.slice(from, to).trim() + (to < text.length ? '...' : '')
-      };
+      var entry = { ref: '', tag: groups[g].el.tagName.toLowerCase(), context: '' };
+      unstamped.push([entry, groups[g].el]);
+      // Every occurrence stays an entry so the counts hold; one an earlier excerpt already
+      // covers widens that excerpt and carries no context of its own.
+      if (span && from <= span.to) {
+        span.to = to;
+        span.entry.context = excerpt(text, span.from, to);
+      } else {
+        entry.context = excerpt(text, from, to);
+        span = { entry: entry, from: from, to: to };
+      }
       if (groups[g].frame) { entry.frame = groups[g].frame; }
       if (groups[g].hidden) { entry.hidden = true; }
-      var inside = controls(groups[g].el);
-      if (inside.controls.length) { entry.controls = inside.controls; }
-      if (inside.more > 0) { entry.moreControls = inside.more; }
+      if (!withControls.has(groups[g].el)) {
+        withControls.add(groups[g].el);
+        var inside = controls(groups[g].el);
+        if (inside.controls.length) { entry.controls = inside.controls; }
+        if (inside.more > 0) { entry.moreControls = inside.more; }
+      }
       matches.push(entry);
       at = hay.indexOf(needle, at + needle.length);
     }
   }
+  stampAll();
   return { matches: matches, more: more };
 })();`;
 }
@@ -1493,6 +1542,7 @@ ${RESOLVER_PRELUDE}
   var hidden = [];
   var total = 0;
   var hiddenTotal = 0;
+  __bcmBeginPass();
 
   function frameOf(el) {
     var doc = el.ownerDocument;

@@ -1,6 +1,7 @@
 import type { ElementTarget } from "@browser-control-mcp/common/server-messages";
 import type { PageRegion } from "@browser-control-mcp/common/extension-messages";
 import {
+  BLOCK_TAGS,
   isElementTargeted,
   jsValue,
   REF_ATTRIBUTE,
@@ -74,18 +75,11 @@ const IMPLIED_TAGS: Record<string, string[]> = {
   listbox: ["select"],
 };
 
-const MAX_SELECT_OPTIONS = 200;
+const LISTED_SELECT_OPTIONS = 20;
+const SCOPED_SELECT_OPTIONS = 200;
 
 const SELF_EVIDENT_INPUT_TYPES = [
   "text", "checkbox", "radio", "submit", "button", "reset", "image", "range", "number", "search",
-];
-
-// Computed display is not consulted for this: it costs a style flush per element.
-export const BLOCK_TAGS = [
-  "address", "article", "aside", "blockquote", "dd", "details", "dialog", "div", "dl", "dt",
-  "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
-  "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section", "table", "tbody", "tfoot",
-  "thead", "tr", "ul", "br", "legend", "caption", "menu", "option", "optgroup",
 ];
 
 const SKIPPED_TAGS = ["script", "style", "noscript", "template", "svg", "canvas", "video", "audio", "object", "embed", "map"];
@@ -273,7 +267,7 @@ function __bcmSelector(el) {
   return parts.join(' > ');
 }
 
-function __bcmDescribe(el, ref, hidden, frame) {
+function __bcmDescribe(el, ref, hidden, frame, optionLimit) {
   var tag = el.tagName.toLowerCase();
   var entry = {
     ref: ref,
@@ -331,20 +325,32 @@ function __bcmDescribe(el, ref, hidden, frame) {
   if (tag === 'select' && !__bcmSensitive(el)) {
     var labels = [];
     var values = [];
-    var chosen = [];
-    var differs = false;
+    var chosenLabels = [];
+    var chosenValues = [];
+    var seen = new Set();
+    // A label that is another option's value would choose that one: values are matched first.
+    var labelOfValue = new Map();
+    for (var o = 0; o < el.options.length; o++) { labelOfValue.set(el.options[o].value, __bcmText(el.options[o])); }
+    var unclear = false;
     for (var i = 0; i < el.options.length; i++) {
       var option = el.options[i];
-      if (i >= ${MAX_SELECT_OPTIONS} && !option.selected) { continue; }
+      var listed = i < optionLimit;
+      if (!listed && !option.selected) { continue; }
       var text = __bcmText(option);
-      labels.push(text);
-      values.push(option.value);
-      if (option.value !== text) { differs = true; }
-      if (option.selected) { chosen.push(option.value); }
+      if (!text || seen.has(text) || (labelOfValue.has(text) && labelOfValue.get(text) !== text)) { unclear = true; }
+      seen.add(text);
+      if (listed) {
+        labels.push(text);
+        values.push(option.value);
+      }
+      if (option.selected) {
+        chosenLabels.push(text);
+        chosenValues.push(option.value);
+      }
     }
     entry.options = labels;
-    if (differs) { entry.optionValues = values; }
-    entry.selectedValues = chosen;
+    if (unclear) { entry.optionValues = values; }
+    entry.selectedValues = unclear ? chosenValues : chosenLabels;
     if (el.options.length > labels.length) { entry.moreOptions = el.options.length - labels.length; }
   }
 
@@ -390,6 +396,8 @@ export interface PageElementItem {
   optionValues?: string[];
   selectedValues?: string[];
   moreOptions?: number;
+  level?: number;
+  collapsedChars?: number;
 }
 
 export type PageItem = PageTextItem | PageElementItem;
@@ -402,6 +410,7 @@ export interface PageReadResult {
   totalElements: number;
   listedElements: number;
   hiddenElements: number;
+  hiddenTextChars: number;
   elementsTruncated: boolean;
   scrollY: number;
   scrollHeight: number;
@@ -413,6 +422,7 @@ export interface PageReadResult {
     width: number;
     height: number;
     hidden?: boolean;
+    frameId?: number;
   }[];
   scopeUnreachableFrame?: { src: string };
   outline?: PageRegion[];
@@ -454,7 +464,8 @@ function __bcmOutline(body, interactive, counted, walked) {
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i];
       if (k.nodeType === 3) {
-        m.chars += k.nodeValue.replace(/\\s+/g, ' ').trim().length;
+        var length = k.nodeValue.replace(/\\s+/g, ' ').trim().length;
+        if (length && __bcmTextShown(k)) { m.chars += length; }
       } else if (k.nodeType === 1) {
         var km = measure(k);
         m.chars += km.chars;
@@ -549,7 +560,7 @@ function __bcmOutline(body, interactive, counted, walked) {
       for (var i = 0; i < kids.length; i++) {
         var k = kids[i];
         if (k.nodeType === 3) {
-          parts.push(k.nodeValue);
+          if (__bcmTextShown(k)) { parts.push(k.nodeValue); }
         } else if (k.nodeType === 1 && !__bcmIsSkipped(k.tagName.toLowerCase()) && __bcmRendered(k)) {
           collect(k);
           if (k.shadowRoot) { collect(k.shadowRoot); }
@@ -623,15 +634,11 @@ function __bcmHeadingLevel(el, tag) {
   }
   return 0;
 }
-function __bcmStyle(el) {
-  var view = el.ownerDocument && el.ownerDocument.defaultView;
-  return view ? view.getComputedStyle(el) : null;
-}
 function __bcmShown(style) {
   return !style || (style.display !== 'none' && style.visibility !== 'hidden');
 }
 function __bcmRendered(el) {
-  return __bcmShown(__bcmStyle(el));
+  return __bcmShown(__bcmStyleOf(el));
 }
 function __bcmStandIn(el) {
   var tag = el.tagName.toLowerCase();
@@ -640,7 +647,7 @@ function __bcmStandIn(el) {
   if (labelDriven && !el.closest('[inert],[aria-hidden=true]')) {
     var shownAbove = true;
     for (var up = el.parentElement; up && shownAbove; up = up.parentElement) {
-      var upStyle = __bcmStyle(up);
+      var upStyle = __bcmStyleOf(up);
       shownAbove = !up.hasAttribute('hidden') && !(upStyle && upStyle.display === 'none');
     }
     var labels = shownAbove ? el.labels || [] : [];
@@ -688,6 +695,7 @@ export function buildSnapshotCode(options: {
 ${SNAPSHOT_HELPERS_SOURCE}
 ${WALKER_SOURCE}
 ${OUTLINE_SOURCE}
+  __bcmBeginPass();
   var scopeRoot = ${scopeExpression};
 
   var scopeFrameSrc = null;
@@ -716,6 +724,7 @@ ${OUTLINE_SOURCE}
   var listedElements = 0;
   var hiddenElements = 0;
   var elementsTruncated = false;
+  var hiddenTextChars = 0;
   var buffer = '';
   var bufferFrame = '';
 
@@ -731,6 +740,10 @@ ${OUTLINE_SOURCE}
     var text = buffer.replace(/\\s+/g, ' ').trim();
     buffer = '';
     if (text) { pushItem({ kind: 'text', text: text }); }
+  }
+
+  function countHidden(value) {
+    hiddenTextChars += value.replace(/\\s+/g, ' ').trim().length;
   }
 
   var hiddenDepth = 0;
@@ -749,7 +762,8 @@ ${OUTLINE_SOURCE}
     el.setAttribute('${REF_ATTRIBUTE}', ref);
     __bcmRemember(ref, el);
     listedElements++;
-    var entry = __bcmDescribe(el, ref, !visible, frame);
+    var optionLimit = el === scopeRoot ? ${jsValue(SCOPED_SELECT_OPTIONS)} : ${jsValue(LISTED_SELECT_OPTIONS)};
+    var entry = __bcmDescribe(el, ref, !visible, frame, optionLimit);
     if (includeSelectors) { entry.selector = __bcmSelector(el); }
     if (entry.role === 'generic') { entry.role = guessed ? 'clickable?' : 'clickable'; }
     entry.kind = 'element';
@@ -764,12 +778,29 @@ ${OUTLINE_SOURCE}
     return !el.querySelector(interactive) && !!__bcmName(el);
   }
 
+  // A heading that only names its one link or button is written on that control's line.
+  function foldHeading(at) {
+    if (items.length !== at + 2) { return; }
+    var title = items[at];
+    var control = items[at + 1];
+    if (title.level && control.kind === 'element' && !control.hidden &&
+        (control.role === 'link' || control.role === 'button') && control.name.toLowerCase() === title.text.toLowerCase()) {
+      control.level = title.level;
+      items.splice(at, 1);
+    }
+  }
+
   function walk(node, frame, suppressText, cursor) {
     var children = node.childNodes;
     for (var i = 0; i < children.length; i++) {
       var child = children[i];
       if (child.nodeType === 3) {
-        if (!suppressText) { buffer += child.nodeValue; }
+        // Blank text is kept whatever hides it, since it only separates words.
+        if (!/\\S/.test(child.nodeValue) || (hiddenDepth === 0 && __bcmTextShown(child))) {
+          if (!suppressText) { buffer += child.nodeValue; }
+        } else if (hiddenDepth === 0) {
+          countHidden(child.nodeValue);
+        }
         continue;
       }
       if (child.nodeType !== 1) { continue; }
@@ -784,9 +815,15 @@ ${OUTLINE_SOURCE}
           var label = __bcmFrameLabel(inner) || 'frame';
           var outerFrame = bufferFrame;
           bufferFrame = label;
-          pushItem({ kind: 'text', text: '[' + label + ']', frame: label });
-          walk(inner.body, label, suppressText, '');
+          var frameShown = __bcmVisible(child);
+          if (frameShown) {
+            pushItem({ kind: 'text', text: '[' + label + ']', frame: label });
+          } else {
+            hiddenDepth++;
+          }
+          walk(inner.body, label, suppressText || !frameShown, '');
           flush();
+          if (!frameShown) { hiddenDepth--; }
           bufferFrame = outerFrame;
         }
         continue;
@@ -796,7 +833,7 @@ ${OUTLINE_SOURCE}
         emitElement(child, frame);
         // A container made focusable by tabindex or a role still holds real controls.
         if (__bcmSwallows(tag) || !child.querySelector(interactive)) { continue; }
-        var within = __bcmStyle(child);
+        var within = __bcmStyleOf(child);
         var withinShown = __bcmShown(within);
         if (!withinShown) { hiddenDepth++; }
         walk(child, frame, true, within ? within.cursor : '');
@@ -805,7 +842,7 @@ ${OUTLINE_SOURCE}
         continue;
       }
 
-      var style = __bcmStyle(child);
+      var style = __bcmStyleOf(child);
       var ownCursor = style ? style.cursor : '';
       if (!__bcmShown(style) || __bcmInClosedDetails(child)) {
         hiddenDepth++;
@@ -816,7 +853,7 @@ ${OUTLINE_SOURCE}
 
       if (tag === 'pre' && hiddenDepth === 0) {
         flush();
-        var pre = (child.innerText || child.textContent || '').replace(/\\s+$/, '');
+        var pre = __bcmShownText(child, countHidden);
         if (pre) { pushItem({ kind: 'text', text: pre }); }
         continue;
       }
@@ -830,9 +867,11 @@ ${OUTLINE_SOURCE}
       var level = __bcmHeadingLevel(child, tag);
       if (level && hiddenDepth === 0) {
         flush();
-        var heading = __bcmText(child);
+        var heading = __bcmShownText(child).replace(/\\s+/g, ' ').trim();
+        var headingAt = items.length;
         if (heading) { pushItem({ kind: 'text', text: heading, level: level }); }
         walk(child, frame, true, ownCursor);
+        foldHeading(headingAt);
         continue;
       }
 
@@ -845,7 +884,7 @@ ${OUTLINE_SOURCE}
       var block = __bcmIsBlock(tag);
       if (block) { flush(); }
       if ((tag === 'td' || tag === 'th') && buffer.trim()) { buffer += ' | '; }
-      if (tag === 'img' && child.alt && hiddenDepth === 0) { buffer += ' ' + child.alt + ' '; }
+      if (tag === 'img' && child.alt && hiddenDepth === 0 && __bcmVisible(child)) { buffer += ' ' + child.alt + ' '; }
       walk(child, frame, suppressText, ownCursor);
       if (child.shadowRoot) { walk(child.shadowRoot, 'shadow:' + tag, suppressText, ownCursor); }
       if (block) { flush(); }
@@ -867,10 +906,10 @@ ${OUTLINE_SOURCE}
         if (!target || walked.some(function (seen) { return seen.contains(target); })) { continue; }
         walked.push(target);
         flush();
-        var outerStyle = target.parentElement ? __bcmStyle(target.parentElement) : null;
+        var outerStyle = target.parentElement ? __bcmStyleOf(target.parentElement) : null;
         var hiddenAbove = false;
         for (var up = target.parentNode; up && !hiddenAbove; up = up.parentNode || up.host) {
-          var upStyle = up.nodeType === 1 ? __bcmStyle(up) : null;
+          var upStyle = up.nodeType === 1 ? __bcmStyleOf(up) : null;
           hiddenAbove = !!upStyle && upStyle.display === 'none';
         }
         if (hiddenAbove) { hiddenDepth++; }
@@ -890,7 +929,7 @@ ${OUTLINE_SOURCE}
   }
   if (start) {
     var startFrame = __bcmFrameLabel(start);
-    var startStyle = start.tagName === 'IFRAME' || start.tagName === 'FRAME' ? null : __bcmStyle(start);
+    var startStyle = start.tagName === 'IFRAME' || start.tagName === 'FRAME' ? null : __bcmStyleOf(start);
     var startCursor = startStyle ? startStyle.cursor : '';
     if (scopeRoot && scopeRoot.matches && scopeRoot.matches(interactive)) {
       emitElement(scopeRoot, startFrame);
@@ -932,6 +971,17 @@ ${OUTLINE_SOURCE}
     if (outlined.omitted) { outlineOmitted = outlined.omitted; }
   }
 
+  var listedControls = new Map();
+  for (var lc = 0; lc < items.length; lc++) {
+    if (items[lc].kind === 'element') { listedControls.set(items[lc].ref, items[lc]); }
+  }
+  // A collapsed section whose toggle is listed is sized on that line instead of in the notice.
+  var collapsed = __bcmCollapsed(start || document.body, ${jsValue(MAX_COLLAPSED_SECTIONS)}, shared, function (toggle, size) {
+    var control = listedControls.get(__bcmRefFor(toggle));
+    if (control && size !== undefined) { control.collapsedChars = size; }
+    return !!control;
+  });
+
   __bcmSweepRefs();
 
   var doc = document.scrollingElement || document.documentElement;
@@ -943,11 +993,12 @@ ${OUTLINE_SOURCE}
     totalElements: totalElements,
     listedElements: listedElements,
     hiddenElements: hiddenElements,
+    hiddenTextChars: hiddenTextChars,
     elementsTruncated: elementsTruncated,
     scrollY: Math.round(doc.scrollTop),
     scrollHeight: Math.round(doc.scrollHeight),
     scrollMax: Math.max(0, Math.round(doc.scrollHeight) - Math.round(doc.clientHeight || 0)),
-    collapsed: __bcmCollapsed(start || document.body, ${jsValue(MAX_COLLAPSED_SECTIONS)}, shared),
+    collapsed: collapsed,
     unreachableFrames: __bcmUnreachableFrames(scopeRoot, shared),
     scopeUnreachableFrame: scopeFrameSrc === null ? undefined : { src: scopeFrameSrc },
     outline: outline,
@@ -998,7 +1049,9 @@ function formatElement(
     tristateWord(item.checked, "checked", "unchecked", "mixed"),
     tristateWord(item.pressed, "pressed", "unpressed", "pressed=mixed"),
     item.selected ? "selected" : null,
-    tristateWord(item.expanded, "expanded", "collapsed", ""),
+    item.collapsedChars === undefined
+      ? tristateWord(item.expanded, "expanded", "collapsed", "")
+      : `collapsed ~${item.collapsedChars}ch`,
   ];
   for (const state of states) {
     if (state) {
@@ -1021,7 +1074,8 @@ function formatElement(
   if (item.hidden) {
     parts.push("hidden");
   }
-  return parts.join(" ");
+  const line = parts.join(" ");
+  return item.level ? `${"#".repeat(item.level)} ${line}` : line;
 }
 
 export function formatPageItems(

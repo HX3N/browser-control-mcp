@@ -387,6 +387,67 @@ describe("MessageHandler", () => {
       });
     });
 
+    describe("lead before an action", () => {
+      it.each([
+        ["waits when the overlay points at an element", { top: 0, left: 0, width: 10, height: 10 }, true],
+        ["does not wait when there is nothing to point at", null, false],
+      ])("%s", async (_name, rect, waits) => {
+        allowTab();
+        defaultConfig.overlayTimings = { leadMs: 37 };
+        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
+          { rect, target: "button", wasInView: true, detail: "clicked", scrollY: 0 },
+        ]);
+        const timer = jest.spyOn(global, "setTimeout");
+
+        await messageHandler.handleDecodedMessage({
+          cmd: "click-element",
+          tabId: 123,
+          ref: "e1",
+          correlationId: "test-correlation-id",
+        } as ServerMessageRequest);
+
+        expect(timer.mock.calls.some(([, ms]) => ms === 37)).toBe(waits);
+        timer.mockRestore();
+      });
+    });
+
+    describe("text cap of a read", () => {
+      it.each([
+        ["a plain read", {}, 50_000],
+        ["a scoped read", { ref: "e1" }, 20_000],
+        ["a full read", { full: true }, 20_000],
+        ["a continued read", { offset: 10 }, 20_000],
+        ["a controls-only read", { controlsOnly: true }, 20_000],
+      ])("cuts %s at its own length", async (_name, extra, length) => {
+        allowTab();
+        (browser.tabs.executeScript as jest.Mock).mockResolvedValue([
+          {
+            items: [{ kind: "text", text: "x".repeat(60_000) }],
+            totalElements: 0,
+            listedElements: 0,
+            hiddenElements: 0,
+            elementsTruncated: false,
+            collapsed: [],
+            unreachableFrames: [],
+          },
+        ]);
+
+        await messageHandler.handleDecodedMessage({
+          cmd: "read-page",
+          tabId: 123,
+          correlationId: "test-correlation-id",
+          ...extra,
+        } as ServerMessageRequest);
+
+        const sent = mockClient.sendResourceToServer.mock.calls[0][0] as unknown as {
+          text: string;
+          isTruncated: boolean;
+        };
+        expect(sent.text).toHaveLength(length);
+        expect(sent.isTruncated).toBe(true);
+      });
+    });
+
     describe("expectedOrigin", () => {
       const clickRequest: ServerMessageRequest = {
         cmd: "click-element",

@@ -201,6 +201,22 @@ describe("the element a find match points at", () => {
   });
 });
 
+describe("matches that share a block", () => {
+  it("lists the block's controls once and merges the excerpts that overlap", () => {
+    const filler = "x".repeat(400);
+    document.body.innerHTML = `<div>KR one, KR two ${filler} KR three <button>Edit</button></div>`;
+
+    const matches = find("KR");
+
+    expect(matches).toHaveLength(3);
+    expect(new Set(matches.map((match) => match.ref)).size).toBe(1);
+    expect(matches.map((match) => !!match.controls)).toEqual([true, false, false]);
+    expect(matches[0].context).toContain("KR one, KR two");
+    expect(matches[1].context).toBe("");
+    expect(matches[2].context).toContain("KR three");
+  });
+});
+
 describe("matches found by control name", () => {
   it("reports one more past the budget, even a budget of none", () => {
     document.body.innerHTML = `<input placeholder="Search"><input placeholder="Search"><input placeholder="Search">`;

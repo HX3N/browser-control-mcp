@@ -71,7 +71,12 @@ import {
   TOP_FRAME_ID,
 } from "./frames";
 import { formatScript } from "./format-script";
-import { buildSnapshotCode, formatPageItems, PageReadResult } from "./page-snapshot";
+import {
+  buildSnapshotCode,
+  formatPageItems,
+  PageElementItem,
+  PageReadResult,
+} from "./page-snapshot";
 import {
   isElementTargeted,
   LIB_INSTALL_CODE,
@@ -187,6 +192,7 @@ interface CommitWatch {
 }
 
 const MAX_PAGE_TEXT_LENGTH = 50_000;
+const MAX_NARROWED_TEXT_LENGTH = 20_000;
 const MAX_SCRIPT_RESULT_LENGTH = 20_000;
 const SLICE_OVERLAP_PX = 80;
 // A fetch spends real network time, so it gets a longer leash than an in-page script.
@@ -261,6 +267,31 @@ function frameHeading(frame: DetachedFrame): string {
   } catch (error) {
     return `frame ${frame.url || frame.frameId}`;
   }
+}
+
+function hiddenLast(frames: DetachedFrame[]): DetachedFrame[] {
+  return [...frames].sort((a, b) => Number(!!a.hidden) - Number(!!b.hidden));
+}
+
+// Applied to the answer of a frame that is not shown: its document judges itself as if it were.
+function hideFramePage(page: PageReadResult, includeHidden: boolean): void {
+  page.items = includeHidden
+    ? page.items
+        .filter((item): item is PageElementItem => item.kind === "element")
+        .map((item) => ({ ...item, hidden: true, level: undefined }))
+    : [];
+  page.hiddenElements = page.totalElements;
+  page.listedElements = includeHidden ? page.listedElements : 0;
+  page.elementsTruncated = includeHidden && page.elementsTruncated;
+  page.hiddenTextChars = 0;
+  page.collapsed = [];
+}
+
+function hideFrameMedia(media: MediaListResult, includeHidden: boolean): void {
+  media.hiddenItems = includeHidden ? media.totalItems : media.totalItems + media.hiddenItems;
+  media.totalItems = includeHidden ? media.totalItems : 0;
+  media.items = includeHidden ? media.items.map((item) => ({ ...item, hidden: true })) : [];
+  media.isTruncated = includeHidden && media.isTruncated;
 }
 
 function elementTargetOf(target: ElementTarget): ElementTarget | undefined {
@@ -701,7 +732,6 @@ export class MessageHandler {
 
     const current = await this.prepareTabAccess(req);
     await this.attachOverlay(req.tabId, "read", t("overlayNavigate"));
-    await delay((await getOverlayTimings()).leadMs);
 
     // A history move has no URL to register a guard for until the document has committed;
     // the onCommitted listener injects it then, which is the same cover a reload gets.
@@ -1111,14 +1141,16 @@ export class MessageHandler {
       await this.mergeDetachedFrames(tabId, page, snapshot);
     }
     if (page.outline && (await isFocusEnabled())) {
-      await this.showOutlineRegions(tabId, page.outline);
+      void this.showOutlineRegions(tabId, page.outline);
       this.shownOutlines.set(tabId, page.outline);
     }
     const whole = formatPageItems(page.items, {
       includeSelectors: req.includeSelectors === true,
       includeHrefs: req.includeHrefs === true,
     });
-    const text = page.outline ? "" : whole.slice(offset, offset + MAX_PAGE_TEXT_LENGTH);
+    const limit =
+      scoped || snapshot.full || snapshot.controlsOnly ? MAX_NARROWED_TEXT_LENGTH : MAX_PAGE_TEXT_LENGTH;
+    const text = page.outline ? "" : whole.slice(offset, offset + limit);
 
     await this.sendResource(
       {
@@ -1134,6 +1166,7 @@ export class MessageHandler {
         listedElements: page.listedElements,
         hiddenElements: page.hiddenElements,
         hiddenListed: includeHidden,
+        hiddenTextChars: page.hiddenTextChars,
         elementsTruncated: page.elementsTruncated,
         scrollY: page.scrollY,
         scrollHeight: page.scrollHeight,
@@ -1159,7 +1192,7 @@ export class MessageHandler {
       includeSelectors?: boolean;
     }
   ): Promise<void> {
-    const frames = await this.detachedFrames(tabId);
+    const frames = hiddenLast(await this.detachedFrames(tabId));
     if (frames.length === 0) {
       return;
     }
@@ -1168,7 +1201,7 @@ export class MessageHandler {
       outlineChars: Number.MAX_SAFE_INTEGER,
       outlineElements: Number.MAX_SAFE_INTEGER,
     });
-    const wasRead = new Set<string>();
+    const wasRead = new Set<number | undefined>();
     const framePages = await Promise.all(
       frames.map((frame) =>
         this.runScript(
@@ -1189,6 +1222,9 @@ export class MessageHandler {
         continue;
       }
       stampFramePage(framePage, frame.frameId);
+      if (frame.hidden) {
+        hideFramePage(framePage, snapshot.includeHidden);
+      }
       if (framePage.items.length > 0) {
         page.items.push({ kind: "text", text: frameHeading(frame), level: 2 });
         page.items.push(...framePage.items);
@@ -1196,13 +1232,14 @@ export class MessageHandler {
       page.totalElements += framePage.totalElements;
       page.listedElements += framePage.listedElements;
       page.hiddenElements += framePage.hiddenElements;
+      page.hiddenTextChars += framePage.hiddenTextChars;
       page.elementsTruncated = page.elementsTruncated || framePage.elementsTruncated;
       page.collapsed = page.collapsed.concat(framePage.collapsed);
-      wasRead.add(frame.url);
+      wasRead.add(frame.frameId);
     }
 
     page.unreachableFrames = page.unreachableFrames.filter(
-      (entry) => !wasRead.has(entry.src)
+      (entry) => !wasRead.has(entry.frameId)
     );
   }
 
@@ -1271,7 +1308,9 @@ export class MessageHandler {
 
     await this.guardDialogs(tabId);
     const budget = Math.max(1, Math.min(FIND_MATCHES.max, req.maxMatches ?? FIND_MATCHES.default));
-    const frames = await this.detachedFrames(tabId);
+    const frames = hiddenLast(await this.detachedFrames(tabId)).filter(
+      (frame) => includeHidden || !frame.hidden
+    );
     const pass = (byName: boolean, reach: DetachedFrame[]) =>
       this.findInDocuments(tabId, reach, budget, (maxMatches) =>
         buildFindCode(queryPhrase, maxMatches, includeHidden, caseSensitive, byName)
@@ -1326,8 +1365,14 @@ export class MessageHandler {
       for (const match of inFrame?.matches ?? []) {
         match.ref = stampFrameRef(match.ref, frame.frameId);
         match.frame = match.frame ?? frameHeading(frame);
+        if (frame.hidden) {
+          match.hidden = true;
+        }
         for (const control of match.controls ?? []) {
           control.ref = stampFrameRef(control.ref, frame.frameId);
+          if (frame.hidden) {
+            control.hidden = true;
+          }
         }
         matches.push(match);
       }
@@ -1501,7 +1546,7 @@ export class MessageHandler {
     const media = results[0] as MediaListResult;
 
     if (!scoped && frameId === TOP_FRAME_ID) {
-      const frames = await this.detachedFrames(tabId);
+      const frames = hiddenLast(await this.detachedFrames(tabId));
       for (const frame of frames) {
         let inFrame: MediaListResult | undefined;
         try {
@@ -1520,6 +1565,9 @@ export class MessageHandler {
         }
         if (!inFrame) {
           continue;
+        }
+        if (frame.hidden) {
+          hideFrameMedia(inFrame, includeHidden);
         }
         const heading = frameHeading(frame);
         for (const item of inFrame.items) {
@@ -2300,7 +2348,7 @@ export class MessageHandler {
       elementTargetOf(req),
       { ...extras, frameId }
     );
-    if (shown) {
+    if (shown?.rect) {
       await delay((await getOverlayTimings()).leadMs);
     }
 
@@ -2576,7 +2624,7 @@ export class MessageHandler {
     }
     const output = results[0];
 
-    await this.drawScriptResult(
+    void this.drawScriptResult(
       req.tabId,
       output.isTruncated ? `${output.result}…` : output.result,
       false

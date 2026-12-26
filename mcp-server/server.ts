@@ -140,6 +140,7 @@ const MAX_BATCH_ACTIONS = 20;
 const MAX_BATCH_WAIT_MS = 10_000;
 const BATCH_TOOL_NAME = "run-browser-actions";
 const PARENT_CHECK_INTERVAL_MS = 5000;
+const NETWORK_URL_CHARS = 200;
 
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".png": "image/png",
@@ -235,24 +236,24 @@ const elementTargetShape = {
   ref: z
     .string()
     .optional()
-    .describe("Element ref; preferred over selector"),
+    .describe("Preferred over selector"),
   selector: z
     .string()
     .optional()
-    .describe("CSS selector if ref absent"),
+    .describe("CSS, if no ref"),
   index: z
     .number()
     .int()
     .min(0)
     .default(0)
-    .describe("Zero-based selector match"),
+    .describe("Selector match, from 0"),
 };
 
 const originGuardShape = {
   expectedOrigin: z
     .string()
     .optional()
-    .describe("URL read-page reported, or its origin; refused if the tab has left it"),
+    .describe("URL or origin from read-page; refused once the tab leaves it"),
 };
 
 function elementTarget(input: {
@@ -407,7 +408,7 @@ defineTool(
       type: "text" as const,
       text:
         `Showing tabs ${offset + 1}-${offset + paginatedTabs.length} of ${totalTabs} total tabs${hasMore ? ` (use offset=${offset + effectiveLimit} to see more)` : ''}\n` +
-        "Each line: id | url | title | last accessed | container (- if none) | held by this session or -",
+        "Each line: id | url | title | last accessed | container (- for the default, firefox-default) | held by this session or -",
     };
 
     const tabContent = paginatedTabs.map((tab) => {
@@ -417,7 +418,9 @@ defineTool(
       }
       return {
         type: "text" as const,
-        text: `${tab.id} | ${tab.url} | ${tab.title} | ${lastAccessed} | ${tab.cookieStoreId ?? "-"} | ${tab.held ? "held" : "-"}`,
+        text: `${tab.id} | ${tab.url} | ${tab.title} | ${lastAccessed} | ${
+          tab.cookieStoreId && tab.cookieStoreId !== "firefox-default" ? tab.cookieStoreId : "-"
+        } | ${tab.held ? "held" : "-"}`,
       };
     });
 
@@ -485,8 +488,9 @@ defineTool(
     text as plain lines, each control as one line with a ref the interaction tools accept:
     [e12] role, its <tag> unless the role implies it, "name", then states (checked, collapsed,
     disabled...) and key="value" pairs, e.g. [e7] combobox "Country" options=["Korea","Japan"]
-    values=["kr","jp"] selected=["kr"]. "clickable": from a handler or focusability; "clickable?":
-    guessed from the pointer cursor.
+    selected=["Korea"]. A select lists 20 options, 200 when read by its own ref; values= is added
+    when labels alone are ambiguous. "collapsed ~1200ch" hides that much text. "clickable": from a
+    handler or focusability; "clickable?": guessed from the pointer cursor.
     "ref" or "selector" reads one element only. Frames and shadow roots are included; a frame
     follows the page under a "## frame host/path" heading.
     A large page read whole comes back as an outline of its regions.
@@ -863,7 +867,7 @@ defineTool(
       .enum(["click", "hover"])
       .default("click")
       .describe(
-        '"hover" moves the pointer over the element without clicking, so the page opens what it keeps for a hover: a tooltip, a dropdown, the hidden buttons of a row. Take a read-page afterwards to reach it. The events are synthetic: a menu the page opens from its own mouse handlers appears, one that relies on CSS :hover alone stays closed. button, clickCount and modifiers are unused'
+        '"hover" only moves the pointer there, opening a tooltip, dropdown or hidden row buttons; read-page then to reach them. Events are synthetic, so what only CSS :hover shows stays closed. Ignores button, clickCount and modifiers'
       ),
     button: z.enum(["left", "middle", "right"]).default("left"),
     clickCount: z
@@ -1074,7 +1078,7 @@ defineTool(
     resource type, status or error, cache hit, and duration. Bodies and headers are not recorded.
     Use it to see which API a click called or whether a request failed. urlPattern keeps the
     list short - "/api/", or a host name; clear drops what was listed so the next call shows
-    only new requests.
+    only new requests. URLs over 200 characters are cut unless urlPattern is given.
   `,
   { title: "Read network requests", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   {
@@ -1111,7 +1115,11 @@ defineTool(
             : "pending";
       const timing =
         request.durationMs !== undefined ? ` ${request.durationMs}ms` : "";
-      return `${request.method} ${request.url} [${request.type}] ${outcome}${timing}`;
+      const url =
+        !urlPattern && request.url.length > NETWORK_URL_CHARS
+          ? `${request.url.slice(0, NETWORK_URL_CHARS)}…`
+          : request.url;
+      return `${request.method} ${url} [${request.type}] ${outcome}${timing}`;
     });
     const header =
       result.total === 0
@@ -1277,7 +1285,7 @@ defineTool(
   "select-page-option",
   `
     Choose one or more options of a select element, matched by value attribute first and visible
-    text second. read-page lists the options of every select.
+    text second. read-page lists a select's first 20 options; read it by its ref for the rest.
   `,
   { title: "Select an option", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   {
@@ -1585,13 +1593,29 @@ browserApi.init().catch((err) => {
   process.exit(1);
 });
 
+// zod writes the safe-integer bounds onto every int that sets none of its own.
+function dropUnboundedLimits(node: unknown): void {
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  const schema = node as Record<string, unknown>;
+  if (schema.maximum === Number.MAX_SAFE_INTEGER) {
+    delete schema.maximum;
+  }
+  if (schema.minimum === Number.MIN_SAFE_INTEGER) {
+    delete schema.minimum;
+  }
+  Object.values(schema).forEach(dropUnboundedLimits);
+}
+
 const transport = new StdioServerTransport();
 const sendMessage = transport.send.bind(transport);
-// The SDK builds tools/list itself and stamps "$schema" on every inputSchema: dropped on the way out.
+// The SDK builds tools/list itself, so what it adds to every inputSchema is dropped on the way out.
 transport.send = (message) => {
   const listed = message as { result?: { tools?: { inputSchema?: Record<string, unknown> }[] } };
   for (const tool of listed.result?.tools ?? []) {
     delete tool.inputSchema?.$schema;
+    dropUnboundedLimits(tool.inputSchema);
   }
   return sendMessage(message);
 };

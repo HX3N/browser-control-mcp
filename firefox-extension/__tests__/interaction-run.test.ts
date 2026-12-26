@@ -1,6 +1,7 @@
 import {
   buildClickCode,
   buildScrollCode,
+  buildSelectOptionCode,
   buildTypeCode,
 } from "../interaction-scripts";
 
@@ -35,6 +36,15 @@ describe("interaction scripts run against a document", () => {
     document.getElementById("send")!.addEventListener("click", () => {
       log.textContent += `[${draft}]`;
     });
+  });
+
+  it("selects by value before label when an earlier option's label is the same", () => {
+    document.body.innerHTML = `
+      <select id="n"><option value="0">1</option><option value="1">2</option></select>`;
+    run(buildSelectOptionCode({ cmd: "select-option", tabId: 1, selector: "#n", values: ["1"] }));
+    expect((document.getElementById("n") as HTMLSelectElement).selectedIndex).toBe(1);
+    run(buildSelectOptionCode({ cmd: "select-option", tabId: 1, selector: "#n", values: ["2"] }));
+    expect((document.getElementById("n") as HTMLSelectElement).selectedIndex).toBe(1);
   });
 
   it("clicks and reports the click count", () => {

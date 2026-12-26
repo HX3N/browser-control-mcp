@@ -115,6 +115,56 @@ describe("listDetachedFrames", () => {
     expect(frames).toHaveLength(MAX_DETACHED_FRAMES);
   });
 
+  function probeAndReport(reports: Record<number, [number, boolean][]>, asked: number[] = []) {
+    return async (frameId: number, code: string) => {
+      if (code.includes("browser.runtime.getFrameId")) {
+        asked.push(frameId);
+        return [reports[frameId]];
+      }
+      // Frame 5 shares its parent's origin, so only its parent can be walked into from it.
+      return [{ reachable: false, parentReachable: frameId === 5, url: "https://other.test/x.html" }];
+    };
+  }
+
+  it("hides a frame under a hidden one, across a frame read through its parent", async () => {
+    (browser.webNavigation.getAllFrames as jest.Mock).mockResolvedValue([
+      { frameId: 0, parentFrameId: -1, url: "https://example.com/" },
+      { frameId: 6, parentFrameId: 5, url: "https://third.test/deep.html" },
+      { frameId: 4, parentFrameId: 0, url: "https://other.test/off.html" },
+      { frameId: 5, parentFrameId: 4, url: "https://other.test/middle.html" },
+      { frameId: 7, parentFrameId: 0, url: "https://other.test/on.html" },
+    ]);
+    const asked: number[] = [];
+
+    const frames = await listDetachedFrames(
+      7,
+      probeAndReport({ 0: [[4, false], [7, true]], 4: [[6, true]] }, asked)
+    );
+
+    expect(frames.map((frame) => [frame.frameId, frame.hidden === true])).toEqual([
+      [6, true],
+      [4, true],
+      [7, false],
+    ]);
+    expect(asked.sort()).toEqual([0, 4]);
+  });
+
+  it("leaves a frame shown when the visibility script fails", async () => {
+    (browser.webNavigation.getAllFrames as jest.Mock).mockResolvedValue([
+      { frameId: 0, parentFrameId: -1, url: "https://example.com/" },
+      { frameId: 4, parentFrameId: 0, url: "https://other.test/off.html" },
+    ]);
+
+    const frames = await listDetachedFrames(7, async (_frameId, code) => {
+      if (code.includes("browser.runtime.getFrameId")) {
+        throw new Error("stalled");
+      }
+      return [{ reachable: false, url: "https://other.test/off.html" }];
+    });
+
+    expect(frames.map((frame) => [frame.frameId, frame.hidden === true])).toEqual([[4, false]]);
+  });
+
   it("answers with nothing when the tab has no frame list", async () => {
     (browser.webNavigation.getAllFrames as jest.Mock).mockRejectedValue(
       new Error("no such tab")
@@ -188,6 +238,7 @@ describe("frame routing", () => {
                   unreachableFrames: [
                     {
                       src: "https://other.test/inner.html",
+                      frameId: 4,
                       width: 300,
                       height: 200,
                     },
@@ -215,6 +266,42 @@ describe("frame routing", () => {
     expect(sent.text).toContain("[f4e1] button");
     expect(sent.unreachableFrames).toEqual([]);
     expect(sent.totalElements).toBe(3);
+  });
+
+  it("does not call a frame unreadable once it was read under a redirected address", async () => {
+    (browser.tabs.executeScript as jest.Mock).mockImplementation(
+      async (_tabId: number, details: { code?: string; frameId?: number }) => {
+        const code = details.code ?? "";
+        if (code.includes("win !== window.top")) {
+          return [{ reachable: false, url: "https://other.test/inner.html" }];
+        }
+        if (code.includes("__bcmCollapsed(")) {
+          return details.frameId === 4
+            ? [emptyPage([{ kind: "text", text: "inside the frame" }])]
+            : [
+                {
+                  ...emptyPage(),
+                  unreachableFrames: [
+                    { src: "https://other.test/start", frameId: 4, width: 300, height: 200 },
+                    { src: "https://other.test/inner.html", frameId: 9, width: 300, height: 200 },
+                  ],
+                },
+              ];
+        }
+        return [true];
+      }
+    );
+
+    await messageHandler.handleDecodedMessage({
+      cmd: "read-page",
+      tabId: 123,
+      correlationId: "read-1",
+    });
+
+    const sent = mockClient.sendResourceToServer.mock.calls[0][0] as unknown as {
+      unreachableFrames: { frameId: number }[];
+    };
+    expect(sent.unreachableFrames.map((frame) => frame.frameId)).toEqual([9]);
   });
 
   it("clicks inside the frame the ref names", async () => {
@@ -252,6 +339,248 @@ describe("frame routing", () => {
         correlationId: "drag-1",
       })
     ).rejects.toThrow("different frames");
+  });
+
+  describe("a detached frame that is not shown", () => {
+    const VISIBILITY_SCRIPT = "browser.runtime.getFrameId";
+
+    type Details = { code?: string; frameId?: number };
+
+    // Frame 4 is display:none in the top document, frame 5 is shown.
+    function twoFrames(includeHidden: boolean, answer: (details: Details, code: string) => unknown) {
+      (browser.storage.local.get as jest.Mock).mockResolvedValue({
+        config: {
+          secret: "test-secret",
+          toolSettings: {},
+          permissionMode: "denylist",
+          domainDenyList: [],
+          ports: [8089],
+          auditLog: [],
+          includeHiddenElements: includeHidden,
+        },
+      });
+      (browser.webNavigation.getAllFrames as jest.Mock).mockResolvedValue([
+        { frameId: 0, parentFrameId: -1, url: "https://example.com/" },
+        { frameId: 4, parentFrameId: 0, url: "https://other.test/off.html" },
+        { frameId: 5, parentFrameId: 0, url: "https://other.test/on.html" },
+      ]);
+      (browser.find.find as jest.Mock).mockResolvedValue({ count: 0 });
+      (browser.tabs.executeScript as jest.Mock).mockImplementation(
+        async (_tabId: number, details: Details) => {
+          const code = details.code ?? "";
+          if (code.includes("win !== window.top")) {
+            const page = details.frameId === 4 ? "off" : "on";
+            return [{ reachable: false, url: `https://other.test/${page}.html` }];
+          }
+          if (code.includes(VISIBILITY_SCRIPT)) {
+            return [[[4, false], [5, true]]];
+          }
+          return [answer(details, code)];
+        }
+      );
+    }
+
+    const button = (ref: string, name: string) => ({
+      kind: "element",
+      ref,
+      role: "button",
+      name,
+      tag: "button",
+    });
+
+    async function read(includeHidden: boolean) {
+      twoFrames(includeHidden, (details, code) => {
+        if (!code.includes("__bcmCollapsed(")) {
+          return true;
+        }
+        if (details.frameId === 4) {
+          return {
+            ...emptyPage([{ kind: "text", text: "secret words" }, button("e1", "Trap")]),
+            totalElements: 1,
+            listedElements: 1,
+            collapsed: [{ label: "secret section", kind: "details" }],
+          };
+        }
+        if (details.frameId === 5) {
+          return {
+            ...emptyPage([{ kind: "text", text: "open words" }, button("e1", "Press")]),
+            totalElements: 1,
+            listedElements: 1,
+          };
+        }
+        return {
+          ...emptyPage([{ kind: "text", text: "the page itself" }]),
+          totalElements: 0,
+          listedElements: 0,
+          unreachableFrames: [
+            { src: "https://other.test/off.html", frameId: 4, width: 0, height: 0, hidden: true },
+          ],
+        };
+      });
+      await messageHandler.handleDecodedMessage({
+        cmd: "read-page",
+        tabId: 123,
+        correlationId: "read-1",
+      });
+      return mockClient.sendResourceToServer.mock.calls[0][0] as unknown as {
+        text: string;
+        totalElements: number;
+        listedElements: number;
+        hiddenElements: number;
+        collapsed: unknown[];
+        unreachableFrames: unknown[];
+      };
+    }
+
+    it("is only counted by a read", async () => {
+      const sent = await read(false);
+
+      expect(sent.text).not.toContain("secret");
+      expect(sent.text).not.toContain("off.html");
+      expect(sent.text).not.toContain("f4e1");
+      expect(sent.text).toContain("open words");
+      expect([sent.totalElements, sent.listedElements, sent.hiddenElements]).toEqual([2, 1, 1]);
+      expect(sent.collapsed).toEqual([]);
+      expect(sent.unreachableFrames).toEqual([]);
+    });
+
+    it("is listed after the visible frames, marked hidden, when a read asks to", async () => {
+      const sent = await read(true);
+
+      expect(sent.text).not.toContain("secret");
+      expect(sent.text).toContain('[f4e1] button "Trap" hidden');
+      expect(sent.text.indexOf("## frame other.test/off.html")).toBeGreaterThan(
+        sent.text.indexOf('[f5e1] button "Press"')
+      );
+      expect([sent.totalElements, sent.listedElements, sent.hiddenElements]).toEqual([2, 2, 1]);
+      expect(sent.collapsed).toEqual([]);
+    });
+
+    it("adds the hidden text of the shown frames only", async () => {
+      twoFrames(false, (details, code) => {
+        if (!code.includes("__bcmCollapsed(")) {
+          return true;
+        }
+        const hiddenTextChars = details.frameId === 4 ? 100 : details.frameId === 5 ? 20 : 3;
+        return { ...emptyPage(), hiddenTextChars };
+      });
+      await messageHandler.handleDecodedMessage({
+        cmd: "read-page",
+        tabId: 123,
+        correlationId: "read-1",
+      });
+
+      expect(mockClient.sendResourceToServer.mock.calls[0][0]).toMatchObject({
+        hiddenTextChars: 23,
+      });
+    });
+
+    async function find(includeHidden: boolean) {
+      const asked: number[] = [];
+      twoFrames(includeHidden, (details, code) => {
+        if (!code.includes("var nameAttributes")) {
+          return true;
+        }
+        asked.push(details.frameId ?? 0);
+        return details.frameId
+          ? {
+              matches: [
+                { ref: "e1", tag: "p", context: "Search", controls: [{ ref: "e2", label: "button" }] },
+              ],
+            }
+          : { matches: [] };
+      });
+      await messageHandler.handleDecodedMessage({
+        cmd: "find-highlight",
+        tabId: 123,
+        queryPhrase: "Search",
+        correlationId: "find-1",
+      });
+      const sent = mockClient.sendResourceToServer.mock.calls[0][0] as unknown as {
+        matches: { ref: string; hidden?: boolean; controls: { ref: string; hidden?: boolean }[] }[];
+      };
+      return { asked, matches: sent.matches };
+    }
+
+    it("is skipped by a find", async () => {
+      const { asked, matches } = await find(false);
+
+      expect(asked).toEqual([0, 5]);
+      expect(matches.map((match) => match.ref)).toEqual(["f5e1"]);
+    });
+
+    it("is searched last by a find that asks for hidden elements", async () => {
+      const { asked, matches } = await find(true);
+
+      expect(asked).toEqual([0, 5, 4]);
+      expect(matches.map((match) => [match.ref, match.hidden])).toEqual([
+        ["f5e1", undefined],
+        ["f4e1", true],
+      ]);
+      expect(matches[1].controls).toEqual([{ ref: "f4e2", label: "button", hidden: true }]);
+    });
+
+    async function media(includeHidden: boolean) {
+      const image = (name: string, hidden?: boolean) => ({
+        url: `https://example.com/${name}.png`,
+        kind: "image",
+        ...(hidden ? { hidden } : {}),
+      });
+      twoFrames(includeHidden, (details, code) => {
+        if (!code.includes("function addPlayable")) {
+          return true;
+        }
+        // Each frame also holds one image its own document hides.
+        const name = details.frameId === 4 ? "off" : details.frameId === 5 ? "on" : "top";
+        const items = [image(name)];
+        if (includeHidden && details.frameId) {
+          items.push(image(`${name}-ghost`, true));
+        }
+        return {
+          items,
+          totalItems: items.length,
+          hiddenItems: details.frameId ? 1 : 0,
+          isTruncated: false,
+          unreachableFrames: details.frameId ? 0 : 2,
+        };
+      });
+      await messageHandler.handleDecodedMessage({
+        cmd: "get-media",
+        tabId: 123,
+        correlationId: "media-1",
+      });
+      const sent = mockClient.sendResourceToServer.mock.calls[0][0] as unknown as {
+        items: { url: string; hidden?: boolean }[];
+        totalItems: number;
+        hiddenItems: number;
+      };
+      return {
+        ...sent,
+        listed: sent.items.map((item) => [item.url.replace(/^.*\/|\.png$/g, ""), item.hidden]),
+      };
+    }
+
+    it("has its media only counted as hidden", async () => {
+      const sent = await media(false);
+
+      expect(sent.listed).toEqual([["top", undefined], ["on", undefined]]);
+      expect(sent.totalItems).toBe(2);
+      expect(sent.hiddenItems).toBe(3);
+    });
+
+    it("has its media listed last, marked hidden, when asked for", async () => {
+      const sent = await media(true);
+
+      expect(sent.listed).toEqual([
+        ["top", undefined],
+        ["on", undefined],
+        ["on-ghost", true],
+        ["off", true],
+        ["off-ghost", true],
+      ]);
+      expect(sent.totalItems).toBe(5);
+      expect(sent.hiddenItems).toBe(3);
+    });
   });
 
   describe("find across documents", () => {

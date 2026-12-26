@@ -1,3 +1,5 @@
+import { RESOLVER_PRELUDE } from "./injected-common";
+
 export const TOP_FRAME_ID = 0;
 
 export const MAX_DETACHED_FRAMES = 16;
@@ -6,6 +8,7 @@ export interface DetachedFrame {
   frameId: number;
   parentFrameId: number;
   url: string;
+  hidden?: boolean;
 }
 
 const REACHABILITY_PROBE = `(function () {
@@ -29,6 +32,17 @@ const REACHABILITY_PROBE = `(function () {
   } catch (err) {
     return answer(false);
   }
+})();`;
+
+export const FRAME_VISIBILITY_CODE = `(function () {
+${RESOLVER_PRELUDE}
+  __bcmBeginPass();
+  var frames = __bcmQueryAll('iframe,frame');
+  var out = [];
+  for (var i = 0; i < frames.length; i++) {
+    out.push([browser.runtime.getFrameId(frames[i]), __bcmVisible(frames[i])]);
+  }
+  return out;
 })();`;
 
 export function stampFrameRef(ref: string, frameId: number): string {
@@ -101,5 +115,57 @@ export async function listDetachedFrames(
       url: frame.url,
     });
   }
+  if (detached.length > 0) {
+    await markHiddenFrames(detached, frames, runProbe);
+  }
   return detached;
+}
+
+// A frame's own document cannot tell whether the element holding it is shown, so the documents
+// around it are asked.
+async function markHiddenFrames(
+  detached: DetachedFrame[],
+  frames: { frameId: number; parentFrameId: number }[],
+  runProbe: (frameId: number, code: string) => Promise<any[]>
+): Promise<void> {
+  const listed = new Map(detached.map((frame) => [frame.frameId, frame]));
+  const parentOf = new Map(frames.map((frame) => [frame.frameId, frame.parentFrameId]));
+  const detachedAbove = (frame: DetachedFrame): DetachedFrame | undefined => {
+    let id = frame.parentFrameId;
+    while (id > TOP_FRAME_ID && !listed.has(id)) {
+      id = parentOf.get(id) ?? TOP_FRAME_ID;
+    }
+    return listed.get(id);
+  };
+
+  const holders = new Set([TOP_FRAME_ID]);
+  for (const frame of detached) {
+    for (let above = detachedAbove(frame); above; above = detachedAbove(above)) {
+      holders.add(above.frameId);
+    }
+  }
+  const notShown = new Set<number>();
+  await Promise.all(
+    Array.from(holders, (holder) =>
+      runProbe(holder, FRAME_VISIBILITY_CODE)
+        .then((results) => {
+          for (const [frameId, shown] of (results?.[0] ?? []) as [number, boolean][]) {
+            if (!shown) {
+              notShown.add(frameId);
+            }
+          }
+        })
+        .catch(() => undefined)
+    )
+  );
+
+  const isHidden = (frame: DetachedFrame): boolean => {
+    const above = detachedAbove(frame);
+    return notShown.has(frame.frameId) || (!!above && isHidden(above));
+  };
+  for (const frame of detached) {
+    if (isHidden(frame)) {
+      frame.hidden = true;
+    }
+  }
 }

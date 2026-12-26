@@ -25,6 +25,7 @@ import {
   getUrlScope,
   isFocusEnabled,
   isMarkEnabled,
+  migrateLeadMs,
   isToolEnabled,
   isToolEnabledIn,
   isDomainInDenyList,
@@ -498,6 +499,7 @@ function initPopupChannel() {
 }
 
 async function initExtension() {
+  await migrateLeadMs();
   let config = await getConfig();
   if (!config.secret) {
     console.log("No secret found, generating new one");

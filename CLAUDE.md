@@ -16,17 +16,20 @@ cd mcp-server && npm start
 ## Structure
 
 `mcp-server` (MCP over stdio, WebSocket to the extension) · `firefox-extension` (MV2, runs every
-action) · `common` (shared message types and limits). Frames are HMAC-signed; each session's
-server takes the next free port of a 16-port range, and the extension probes all 16 and keeps a
-server only once it answers a signed hello.
+action) · `common` (shared message types and limits). Frames are HMAC-signed. Every session has a
+server process of its own, and all of them share one port: the first to bind it is the hub, the
+rest join it as peers. The extension probes a 16-port range and keeps a server only once it answers
+a signed hello.
 
 | File | Role |
 | --- | --- |
 | `common/server-messages.ts`, `common/extension-messages.ts` | Command and response types |
 | `common/limits.ts`, `mcp-server/limits.ts` | Limits both sides apply, and the server's copy of them |
 | `mcp-server/server.ts`, `mcp-server/browser-api.ts` | Tool definitions, round trip |
+| `mcp-server/session-hub.ts` | Port discovery, hub and peer roles, routing between sessions, handover |
 | `mcp-server/read-output.ts` | Text of read-page and find-text-in-page answers: header, outline, notices, find summary |
 | `firefox-extension/background.ts` | Entry, WebSocket clients, popup channel, storage watchers |
+| `firefox-extension/session-channel.ts` | One handler per session, and the connection it is reached through |
 | `firefox-extension/message-handler.ts` | Executes every command; both permission gates |
 | `firefox-extension/extension-config.ts` | Tool registry, permission mode, overlay settings, storage |
 | `firefox-extension/tab-access.ts`, `tab-authorization.ts` | Permission mode, per-tab grants |
@@ -70,7 +73,20 @@ server only once it answers a signed hello.
 - A command waits `CONNECTION_WAIT_MS` for the extension. A drop rejects every pending request at
   once and never resends one, since it may already have run; retrying is the client's call.
 - The server exits when stdin ends or closes and when its parent process is gone (polled), so an
-  orphan never holds a port.
+  orphan never stays the hub.
+- A session is its `sessionId`, one per server process, signed into every request; never its port.
+  The hub passes frames on as the text it got and routes an answer by `correlationId`.
+- A server joins a hub anywhere in the range before it binds, and binds the lowest free port only
+  when there is none. `isPortInUse` connects instead of binding: a probe that binds takes the port
+  from a session claiming it, and the sessions split over several hubs.
+- When the hub leaves, its peers rescan on their own. A full range fails the call, not the process,
+  and the next call scans again.
+- The hub lists its sessions to the extension after `welcome` and on each change. A session that
+  left the list has ended, and its tabs are released. One whose connection closed keeps its handler
+  and tabs for `SESSION_GRACE_MS`, so it survives a hub change; a port switched off in the popup
+  ends its sessions at once.
+- A request without a `sessionId` comes from a server that serves one session: its port stands in
+  for the id, and it gets no grace.
 - A connection counts only after the server answers the extension's signed `hello` with a signed
   `welcome`; the extension drops a server that misses pongs for `PONG_TIMEOUT_MS`.
 - The extension opens a WebSocket only to a port that answered a plain HTTP request: Firefox holds
@@ -118,11 +134,21 @@ server only once it answers a signed hello.
   different frames are refused. A capture of an element in such a frame crops the frame element in
   the outermost document that can be walked, since nothing in the top viewport places that
   element's own box.
-- Hidden elements are listed only with the popup switch on, after the visible ones, marked
-  hidden and untrusted. Off-document boxes count as hidden (`__bcmWithinPage`). A shown label
+- Hidden elements are listed only with the popup switch on, marked hidden and untrusted: a read
+  keeps document order, finds and media lists put them last. A shown label
   stands in for a hidden control only when clicking it operates the control (checkbox, radio,
   file), even one its own `display:none` or `hidden` takes out, but not one an ancestor hides:
   a text field parked off the page is a trap even when its label shows.
+- Visibility is judged in one place, `injected-common.ts`: `__bcmVisible` for an element,
+  `__bcmTextShown` for a text node. Both look through the ancestors (opacity, clip, zero-size
+  overflow, skipped rendering, the frame's own element) and at the reachable area; a text also at
+  the box and colour it is drawn with. Never judge by an element's own style alone, and never
+  read `innerText` for page text.
+- Verdicts are cached for one synchronous pass. A script that reads the page opens with
+  `__bcmBeginPass()`, and again after it changed or scrolled the page.
+- Left as visible on purpose: text cut off at the end side of an overflow box (carousels,
+  clamped text). A control's name may come from visually hidden text. Hidden text a read left out
+  is reported by length only (`hiddenText`).
 - `__bcmSensitive` decides what is masked: `password`/`hidden` inputs and the `autocomplete`
   tokens for passwords, one-time codes and card numbers. A masked field, checkbox and radio
   included, reports length, never value, lends no own text to its name, and a masked `<select>`
@@ -149,6 +175,8 @@ server only once it answers a signed hello.
   (`__bcmMultiline`).
 - `wait-for-page` keeps its text baseline in `textBaselines` per tab and scope; a navigation drops
   it. The wait lives in the background, not in a script, because it can outlast `runScript`.
+  A fade-in shows text without a DOM insertion, so the watch also reads again on style changes and
+  while an animation that ends is running; one that never ends is ignored as a spinner.
 - An element wait probes once, then watches inside the page in slices of `WAIT_WATCH_SLICE_MS`; a
   slice cut short, by a navigation among others, hands over to a plain probe.
 - The watch samples on uneven gaps (`settleMs`, then ×0.75 and ×1.25), so a spinner whose period
@@ -173,9 +201,10 @@ server only once it answers a signed hello.
 - The scroll script asks `window.__bcmOverlay.beginSwipe()` for the sweep length and glides the
   page with `__bcmSweepEase` for exactly that long; the sweep plays once. `sweepMs` is an
   overlay timing. The easing exists twice on purpose (`sweep-ease.ts`, runtime `sweepEase`).
+- The lead (`leadMs`) is waited only when the overlay points at an element.
 - `execute-js` draws the panel twice: the script, re-indented by `format-script.ts`, before it
   runs, and the result or the error after. A result lands only on a panel a script already
-  opened, and the error draw is not awaited — a frozen page must still fail.
+  opened, and neither draw is awaited: the answer goes first, and a frozen page must still fail.
 - Overlay failures are swallowed; they never break an interaction.
 
 **Dialogs**

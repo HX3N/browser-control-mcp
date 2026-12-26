@@ -43,6 +43,17 @@ describe("controls a read lists", () => {
     Element.prototype.getBoundingClientRect = originalRect;
   });
 
+  it("adds option values only when a label cannot pick one out", () => {
+    const [repeated, blank] = listed(`
+      <select><option value="1">Same</option><option value="2" selected>Same</option></select>
+      <select><option value="none"></option><option value="kr" selected>Korea</option></select>
+    `);
+
+    expect(repeated.optionValues).toEqual(["1", "2"]);
+    expect(repeated.selectedValues).toEqual(["2"]);
+    expect(blank.optionValues).toEqual(["none", "kr"]);
+  });
+
   it("lists the widget roles a custom dropdown, tree, grid or spinner uses", () => {
     const items = listed(`
       <div role="listbox" aria-label="Fruit"></div>
@@ -295,10 +306,15 @@ describe("controls a read lists", () => {
     ).join("");
     const [select] = listed(`<select aria-label="Long">${options}</select>`);
 
-    expect(select.options).toHaveLength(201);
-    expect(select.options?.[200]).toBe("Option 240");
-    expect(select.selectedValues).toEqual(["v240"]);
-    expect(select.moreOptions).toBe(49);
+    expect(select.options).toHaveLength(20);
+    expect(select.selectedValues).toEqual(["Option 240"]);
+    expect(select.moreOptions).toBe(230);
+    expect(select.optionValues).toBeUndefined();
+
+    const [scoped] = elements(read({ target: { selector: "select" } }));
+
+    expect(scoped.options).toHaveLength(200);
+    expect(scoped.moreOptions).toBe(50);
   });
 
   it("follows an open combobox to the popup rendered elsewhere when reading it alone", () => {
@@ -443,7 +459,7 @@ describe("the line a control is written as", () => {
     );
   });
 
-  it("lists options by label, adding values only where one differs", () => {
+  it("lists options by label, adding values when the read carries them", () => {
     expect(
       line({ role: "combobox", tag: "select", options: ["S", "M"], selectedValues: ["M"] })
     ).toBe('[e1] combobox options=["S","M"] selected=["M"]');
@@ -482,7 +498,7 @@ describe("a field and its label", () => {
     const text = formatPageItems(read().items, { includeSelectors: false, includeHrefs: false });
 
     expect(text.split("\n")).toEqual([
-      '[e1] combobox "Country" options=["Korea","Japan"] values=["kr","jp"] selected=["kr"]',
+      '[e1] combobox "Country" options=["Korea","Japan"] selected=["Korea"]',
       '[e2] textbox <textarea> "Notes" value="Hello"',
       '[e3] checkbox "I agree" unchecked',
     ]);

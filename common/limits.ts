@@ -6,5 +6,5 @@ export const CAPTURE = { quality: 70, scale: 1, slices: 1, maxSlices: 8, sliceHe
 export const READ_ELEMENTS_DEFAULT = 500;
 export const WAIT_TIMEOUT_MS = { selector: 5_000, text: 30_000, max: 180_000 };
 export const TEXT_SETTLE_MS = { default: 800, max: 5_000 };
-export const NETWORK_REQUESTS = { default: 100, max: 300 };
+export const NETWORK_REQUESTS = { default: 30, max: 300 };
 export const PORT_SCAN_RANGE = 16;

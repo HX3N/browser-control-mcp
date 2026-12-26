@@ -63,6 +63,7 @@ const mockBrowser = {
     contains: jest.fn(),
   },
   runtime: {
+    getFrameId: jest.fn(),
     getURL: jest.fn(),
   },
   i18n: {

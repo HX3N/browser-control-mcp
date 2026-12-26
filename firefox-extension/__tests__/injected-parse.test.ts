@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_OVERLAY_COLORS,
 } from "../extension-config";
+import { FRAME_VISIBILITY_CODE } from "../frames";
 
 const target = { ref: "e7", selector: undefined, index: 0 };
 const bySelector = { ref: undefined, selector: "#list", index: 2 };
@@ -127,6 +128,7 @@ const cases: [string, string][] = [
     }),
   ],
   ["quiet probe", buildQuietProbeCode(false)],
+  ["frame visibility", FRAME_VISIBILITY_CODE],
 ];
 describe("injected script builders emit parsable JavaScript", () => {
   for (const [name, code] of cases) {
@@ -147,7 +149,7 @@ describe("execute js results", () => {
     await expect(
       runExecuteJs("return Promise.resolve({ answer: 42 });")
     ).resolves.toEqual({
-      result: JSON.stringify({ answer: 42 }, null, 2),
+      result: JSON.stringify({ answer: 42 }),
       isTruncated: false,
     });
   });

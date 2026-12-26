@@ -1,4 +1,4 @@
-import { PAGE_READ_SOURCE, ROOT_WALKER_SOURCE } from "../injected-common";
+import { PAGE_READ_SOURCE, ROOT_WALKER_SOURCE, VISIBILITY_SOURCE } from "../injected-common";
 
 interface CollapsedSection {
   label: string;
@@ -8,7 +8,7 @@ interface CollapsedSection {
 
 function run<T>(call: string): T {
   return new Function(
-    `${ROOT_WALKER_SOURCE}\n${PAGE_READ_SOURCE}\nreturn ${call};`
+    `${ROOT_WALKER_SOURCE}\n${VISIBILITY_SOURCE}\n${PAGE_READ_SOURCE}\nreturn ${call};`
   )() as T;
 }
 
@@ -28,8 +28,14 @@ const readRoots = () => run<Element[]>("__bcmReadRoots(document.body)");
 
 function stubRects() {
   const original = Element.prototype.getBoundingClientRect;
+  const sizes = ["clientWidth", "clientHeight"].map(
+    (name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)!] as const
+  );
 
   beforeAll(() => {
+    for (const [name] of sizes) {
+      Object.defineProperty(Element.prototype, name, { configurable: true, get: () => 10 });
+    }
     Element.prototype.getBoundingClientRect = function (this: Element) {
       const size = (this as HTMLElement).style?.display === "none" ? 0 : 10;
       return { width: size, height: size, toJSON: () => ({}) } as DOMRect;
@@ -37,6 +43,9 @@ function stubRects() {
   });
 
   afterAll(() => {
+    for (const [name, descriptor] of sizes) {
+      Object.defineProperty(Element.prototype, name, descriptor);
+    }
     Element.prototype.getBoundingClientRect = original;
   });
 }
@@ -52,9 +61,6 @@ function frameOn(iframe: HTMLIFrameElement, contentDocument: Document | null) {
   Object.defineProperty(iframe, "contentDocument", {
     configurable: true,
     get() {
-      if (!contentDocument) {
-        throw new DOMException("cross-origin");
-      }
       return contentDocument;
     },
   });
@@ -155,10 +161,12 @@ describe("frames", () => {
       document.implementation.createHTMLDocument("near")
     );
     frameOn(document.getElementById("far") as HTMLIFrameElement, null);
+    (browser.runtime.getFrameId as jest.Mock).mockReturnValueOnce(4);
 
     expect(unreachableFrames()).toEqual([
       {
         src: "https://chat.example.com/",
+        frameId: 4,
         name: "Chat",
         width: 10,
         height: 10,

@@ -243,6 +243,7 @@ export interface ExtensionConfig {
   consoleCapture?: boolean;
   consoleLevel?: ConsoleCaptureLevel;
   overlayTimings?: Partial<OverlayTimings>;
+  leadMsMigrated?: boolean;
   overlayColors?: StoredOverlayColors;
   imageLimitBytes?: number;
 }
@@ -289,7 +290,7 @@ export interface OverlayTimings {
 export const DEFAULT_OVERLAY_TIMINGS: OverlayTimings = {
   statusResetMs: 5000,
   holdReleaseMs: 60_000,
-  leadMs: 1000,
+  leadMs: 400,
   sweepMs: 2000,
 };
 
@@ -367,8 +368,20 @@ export async function setOverlayTimings(
   patch: Partial<OverlayTimings>
 ): Promise<void> {
   const config = await readConfig();
-  const current = await getOverlayTimings();
-  config.overlayTimings = { ...current, ...patch };
+  config.overlayTimings = { ...config.overlayTimings, ...patch };
+  await saveConfig(config);
+}
+
+// Earlier saves wrote every timing, so a stored 1000 is the old default rather than a choice.
+export async function migrateLeadMs(): Promise<void> {
+  const config = await readConfig();
+  if (config.leadMsMigrated) {
+    return;
+  }
+  if (config.overlayTimings?.leadMs === 1000) {
+    delete config.overlayTimings.leadMs;
+  }
+  config.leadMsMigrated = true;
   await saveConfig(config);
 }
 

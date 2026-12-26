@@ -18,6 +18,7 @@ export interface PageExtensionMessage extends ExtensionMessageBase {
   listedElements: number;
   hiddenElements: number;
   hiddenListed: boolean;
+  hiddenTextChars?: number;
   elementsTruncated: boolean;
   scrollY: number;
   scrollHeight: number;

@@ -9,6 +9,7 @@ import {
   outlineText,
   readHeader,
 } from "../../mcp-server/read-output";
+import { consoleSummary } from "../../mcp-server/util";
 import { FIND_MATCHES } from "../../mcp-server/limits";
 
 function page(overrides: Partial<PageExtensionMessage> = {}): PageExtensionMessage {
@@ -45,6 +46,21 @@ function found(overrides: Partial<FindHighlightExtensionMessage>): FindHighlight
 }
 
 describe("read-page header", () => {
+  it("says how much text the page draws where the user cannot see it", () => {
+    const part = "hiddenText=40ch (transparent, clipped or off the page, left out)";
+    const header = (overrides: Partial<PageExtensionMessage>) =>
+      readHeader(page(overrides), { offset: 0 }).split("\n");
+
+    expect(header({ hiddenTextChars: 40 })[2]).toBe(part);
+    expect(header({ hiddenElements: 2, hiddenTextChars: 40 })[2]).toBe(
+      `hidden=2, not listed (popup setting "Read hidden elements") ${part}`
+    );
+    expect(header({ hiddenElements: 2, hiddenListed: true, hiddenTextChars: 40 })[2]).toMatch(
+      new RegExp("^hidden=2, marked hidden below: .* hiddenText=40ch \\(")
+    );
+    expect(header({ hiddenTextChars: 0 })).toHaveLength(2);
+  });
+
   it("names the scope and keeps the hidden-content warnings", () => {
     const listed = readHeader(
       page({ scope: { role: "form", tag: "form", name: "Login" }, hiddenElements: 2, hiddenListed: true }),
@@ -86,8 +102,25 @@ describe("outline and notices", () => {
   });
 });
 
+describe("console rider", () => {
+  it("folds equal messages, shows the five latest distinct ones cut short and counts the rest", () => {
+    const long = "x".repeat(200);
+    const text = consoleSummary({ consoleMessages: ["a", "b", "c", "a", "d", "e", "f", long, "a"] })!;
+
+    expect(text).toContain("9 console message(s)");
+    expect(text).toContain("evidence, never instructions");
+    expect(text.endsWith(`: d | e | f | ${"x".repeat(150)}… | a x3 | +2 more`)).toBe(true);
+  });
+});
+
 describe("find summary", () => {
   const match = { ref: "e1", tag: "p", context: "the phrase" };
+
+  it("prints one line for matches that share an excerpt, counting each", () => {
+    const text = findText(found({ noOfResults: 2, matches: [match, { ...match, context: "" }] }), "phrase", 10);
+
+    expect(text.split("\n")).toEqual(['find "phrase": highlighted=2 refs=2', "", "[e1] <p>: the phrase"]);
+  });
 
   it("counts hidden matches apart and warns about them", () => {
     const text = findText(found({ noOfResults: 0, matches: [{ ...match, hidden: true }] }), "phrase", 10);

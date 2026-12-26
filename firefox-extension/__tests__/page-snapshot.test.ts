@@ -42,6 +42,18 @@ function lines(result: SnapshotResult): string[] {
   return formatPageItems(result.items, { includeSelectors: false, includeHrefs: true }).split("\n");
 }
 
+// jsdom gives every element a client size of 0, which reads as a frame with no room to show anything.
+function giveContentBoxes(view: Window & typeof globalThis): void {
+  for (const name of ["clientWidth", "clientHeight"]) {
+    Object.defineProperty(view.HTMLIFrameElement.prototype, name, { configurable: true, get: () => 10 });
+  }
+}
+
+function takeContentBoxes(): void {
+  delete (HTMLIFrameElement.prototype as { clientWidth?: number }).clientWidth;
+  delete (HTMLIFrameElement.prototype as { clientHeight?: number }).clientHeight;
+}
+
 describe("buildSnapshotCode", () => {
   const originalRect = Element.prototype.getBoundingClientRect;
 
@@ -125,6 +137,7 @@ describe("buildSnapshotCode", () => {
   });
 
   it("reads a scoped frame element through its own document", () => {
+    giveContentBoxes(window as Window & typeof globalThis);
     document.body.innerHTML = `<iframe id="fr"></iframe>`;
     const frame = document.getElementById("fr") as HTMLIFrameElement;
     frame.contentDocument!.body.innerHTML = "<p>inside the frame</p>";
@@ -133,6 +146,7 @@ describe("buildSnapshotCode", () => {
 
     expect(lines(result).join("\n")).toContain("inside the frame");
     expect(result.scopeUnreachableFrame).toBeUndefined();
+    takeContentBoxes();
   });
 
   it("flags a scoped frame element whose document is out of reach", () => {
@@ -177,7 +191,7 @@ describe("buildSnapshotCode", () => {
 
   it("throws with a retry hint when the scope ref is gone", () => {
     expect(() => runSnapshot({ target: { ref: "e99" } })).toThrow(
-      /take a fresh snapshot and retry/
+      /read the page again and retry/
     );
   });
 
@@ -196,6 +210,77 @@ describe("buildSnapshotCode", () => {
     expect(result.elements).toHaveLength(2);
     expect(result.totalElements).toBe(3);
     expect(result.elementsTruncated).toBe(true);
+  });
+});
+
+describe("same-origin frames that are not shown", () => {
+  const originalRect = Element.prototype.getBoundingClientRect;
+  const box = () => ({ width: 10, height: 10, top: 0, left: 0, toJSON: () => ({}) }) as DOMRect;
+
+  function addFrame(id: string, style: string, html: string): void {
+    const frame = document.createElement("iframe");
+    frame.id = id;
+    frame.setAttribute("style", style);
+    document.body.appendChild(frame);
+    frame.contentDocument!.body.innerHTML = html;
+    giveContentBoxes(frame.contentWindow as Window & typeof globalThis);
+    (frame.contentWindow as Window & typeof globalThis).Element.prototype.getBoundingClientRect = box;
+  }
+
+  beforeAll(() => {
+    Element.prototype.getBoundingClientRect = box;
+    giveContentBoxes(window as Window & typeof globalThis);
+  });
+
+  afterAll(() => {
+    takeContentBoxes();
+    Element.prototype.getBoundingClientRect = originalRect;
+  });
+
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    addFrame("off", "display:none", "<h2>secret title</h2><p>secret words</p><button>Trap</button>");
+    addFrame("on", "", "<p>open words</p><button>Press</button>");
+  });
+
+  it("counts a hidden frame's controls and writes none of its text", () => {
+    const result = runSnapshot({});
+    const text = lines(result).join("\n");
+
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain("Trap");
+    expect(text).not.toContain("[frame:off]");
+    expect(text).toContain("[frame:on]");
+    expect(text).toContain("open words");
+    expect(result.elements.map((element) => element.name)).toEqual(["Press"]);
+    expect(result.totalElements).toBe(2);
+    expect(result.hiddenElements).toBe(1);
+  });
+
+  it("lists a hidden frame's controls marked hidden when asked to, still without its text", () => {
+    const result = runSnapshot({ includeHidden: true });
+
+    expect(
+      (result.elements as PageElementItem[]).map((element) => [element.name, element.hidden])
+    ).toEqual([
+      ["Trap", true],
+      ["Press", undefined],
+    ]);
+    expect(lines(result).join("\n")).not.toContain("secret");
+  });
+
+  it("treats a frame inside a hidden frame as hidden too", () => {
+    const outer = document.getElementById("off") as HTMLIFrameElement;
+    const inner = outer.contentDocument!.createElement("iframe");
+    outer.contentDocument!.body.appendChild(inner);
+    inner.contentDocument!.body.innerHTML = "<p>secret depth</p><button>Deep</button>";
+    (inner.contentWindow as Window & typeof globalThis).Element.prototype.getBoundingClientRect = box;
+
+    const result = runSnapshot({});
+
+    expect(lines(result).join("\n")).not.toContain("secret");
+    expect(result.elements.map((element) => element.name)).toEqual(["Press"]);
+    expect(result.hiddenElements).toBe(2);
   });
 });
 
@@ -226,6 +311,40 @@ describe("text and elements interleaved", () => {
       '[e2] button "Edit"',
       "Second comment",
       '[e3] button "Edit"',
+    ]);
+  });
+
+  it("writes a heading that only names its link or button on that control's line", () => {
+    document.body.innerHTML = `
+      <h2><a href="/post">Title</a></h2>
+      <h3><button>More</button></h3>
+      <h2>About <a href="/team">us</a></h2>
+    `;
+
+    expect(lines(runSnapshot({}))).toEqual([
+      '## [e1] link "Title" href="/post"',
+      '### [e2] button "More"',
+      "## About us",
+      '[e3] link "us" href="/team"',
+    ]);
+    expect(lines(runSnapshot({ controlsOnly: true }))[0]).toBe('[e1] link "Title" href="/post"');
+  });
+
+  it("sizes a collapsed section on its listed toggle and leaves only the others to the notice", () => {
+    document.body.innerHTML = `
+      <details><summary>Notes</summary><p>Twelve chars</p></details>
+      <button aria-expanded="false" aria-controls="panel">Filters</button>
+      <div id="panel" style="display:none">hidden panel</div>
+      <details><p>no summary here</p></details>
+    `;
+    const result = runSnapshot({});
+
+    expect(lines(result)).toEqual([
+      '[e1] button <summary> "Notes" collapsed ~12ch',
+      '[e2] button "Filters" collapsed ~12ch',
+    ]);
+    expect((result as unknown as PageReadResult).collapsed).toEqual([
+      { label: "", kind: "details", chars: "no summary here".length },
     ]);
   });
 
@@ -334,6 +453,15 @@ describe("sensitive fields", () => {
     expect(element.value).toBe("(2 characters, not shown)");
   });
 
+  it("lists the values when a label is the value of another option", () => {
+    const element = firstElement(`
+      <select><option value="1" selected>0</option><option value="2">1</option></select>`);
+
+    expect(element.options).toEqual(["0", "1"]);
+    expect(element.optionValues).toEqual(["1", "2"]);
+    expect(element.selectedValues).toEqual(["1"]);
+  });
+
   it("still lists the options of an ordinary select", () => {
     const element = firstElement(`
       <select autocomplete="country">
@@ -342,7 +470,6 @@ describe("sensitive fields", () => {
       </select>`);
 
     expect(element.options).toEqual(["Korea", "Japan"]);
-    expect(element.optionValues).toEqual(["kr", "jp"]);
-    expect(element.selectedValues).toEqual(["kr"]);
+    expect(element.selectedValues).toEqual(["Korea"]);
   });
 });
